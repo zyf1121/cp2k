@@ -594,6 +594,9 @@ CONTAINS
       CALL section_vals_val_get(global_section, "PREFERRED_DIAG_LIBRARY", i_val=i_diag)
       CALL section_vals_val_get(global_section, "DIRECT_GENERALIZED_DIAGONALIZATION", &
                                 l_val=globenv%direct_generalized_diagonalization, explicit=direct_explicit)
+#if defined(__CUSOLVERMP)
+      IF (.NOT. direct_explicit .AND. globenv%direct_generalized_diagonalization) direct_explicit = .TRUE.
+#endif
       CALL section_vals_val_get(global_section, "PREFERRED_CHOLESKY_LIBRARY", i_val=i_cholesky)
       CALL section_vals_val_get(global_section, "PREFERRED_DGEMM_LIBRARY", i_val=i_dgemm)
       CALL section_vals_val_get(global_section, "EPS_CHECK_DIAG", r_val=globenv%eps_check_diag)
@@ -1220,6 +1223,9 @@ CONTAINS
       CALL section_vals_val_get(global_section, "PREFERRED_DIAG_LIBRARY", explicit=diag_lib_explicit)
       cusolver_n_min = globenv%cusolver_n_min
       CALL section_vals_val_get(global_section, "DIRECT_GENERALIZED_DIAGONALIZATION", explicit=direct_explicit)
+#if defined(__CUSOLVERMP)
+      IF (.NOT. direct_explicit .AND. globenv%direct_generalized_diagonalization) direct_explicit = .TRUE.
+#endif
       CALL section_vals_val_get(global_section, "ELPA_ONE_STAGE", explicit=stage_explicit)
       device_count = 0
       IF (globenv%diag_library == "ELPA") THEN

@@ -150,7 +150,11 @@ CONTAINS
                                         "ScaLAPACK library (shorthand)", &
                                         "cuSOLVER (CUDA GPU library)", &
                                         "DLA-Future (CUDA/HIP GPU library)"), &
+#if defined(__CUSOLVERMP)
+                          default_i_val=FM_DIAG_TYPE_CUSOLVER)
+#else
                           default_i_val=FM_DIAG_TYPE_DEFAULT)
+#endif
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
@@ -162,7 +166,11 @@ CONTAINS
                           "but selects a direct one-rank cuSOLVER solve from order 1248. "// &
                           "An explicit F disables this automatic selection.", &
                           usage="DIRECT_GENERALIZED_DIAGONALIZATION", &
+#if defined(__CUSOLVERMP)
+                          default_l_val=.TRUE., lone_keyword_l_val=.TRUE.)
+#else
                           default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
+#endif
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
@@ -884,7 +892,11 @@ CONTAINS
       NULLIFY (keyword)
       CALL keyword_create(keyword, __LOCATION__, name="BACKEND", &
                           description="Selects the backed used by the grid library.", &
+#if defined(__OFFLOAD_CUDA)
+                          default_i_val=GRID_BACKEND_GPU, &
+#else
                           default_i_val=GRID_BACKEND_AUTO, &
+#endif
                           enum_i_vals=[GRID_BACKEND_AUTO, GRID_BACKEND_REF, GRID_BACKEND_CPU, &
                                        GRID_BACKEND_GPU], &
                           enum_c_vals=s2a("AUTO", "REFERENCE", "CPU", "GPU"), &
