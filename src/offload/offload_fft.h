@@ -175,6 +175,51 @@ static inline void offload_fftPlanMany(offload_fftHandle *plan, int rank,
 }
 
 /*******************************************************************************
+ * \brief Wrappers for shared-workspace cuFFT/hipFFT plan creation.
+ ******************************************************************************/
+static inline void offload_fftCreate(offload_fftHandle *plan) {
+#if defined(__OFFLOAD_CUDA)
+  OFFLOAD_FFT_CHECK(cufftCreate(plan));
+#elif defined(__OFFLOAD_HIP)
+  OFFLOAD_FFT_CHECK(hipfftCreate(plan));
+#endif
+}
+
+static inline void offload_fftSetAutoAllocation(offload_fftHandle plan,
+                                                int autoAllocate) {
+#if defined(__OFFLOAD_CUDA)
+  OFFLOAD_FFT_CHECK(cufftSetAutoAllocation(plan, autoAllocate));
+#elif defined(__OFFLOAD_HIP)
+  OFFLOAD_FFT_CHECK(hipfftSetAutoAllocation(plan, autoAllocate));
+#endif
+}
+
+static inline void offload_fftMakePlanMany(offload_fftHandle plan, int rank,
+                                           int *n, int *inembed, int istride,
+                                           int idist, int *onembed, int ostride,
+                                           int odist, offload_fftType type,
+                                           int batch, size_t *workSize) {
+#if defined(__OFFLOAD_CUDA)
+  OFFLOAD_FFT_CHECK(cufftMakePlanMany(plan, rank, n, inembed, istride, idist,
+                                      onembed, ostride, odist, type, batch,
+                                      workSize));
+#elif defined(__OFFLOAD_HIP)
+  OFFLOAD_FFT_CHECK(hipfftMakePlanMany(plan, rank, n, inembed, istride, idist,
+                                       onembed, ostride, odist, type, batch,
+                                       workSize));
+#endif
+}
+
+static inline void offload_fftSetWorkArea(offload_fftHandle plan,
+                                          void *workArea) {
+#if defined(__OFFLOAD_CUDA)
+  OFFLOAD_FFT_CHECK(cufftSetWorkArea(plan, workArea));
+#elif defined(__OFFLOAD_HIP)
+  OFFLOAD_FFT_CHECK(hipfftSetWorkArea(plan, workArea));
+#endif
+}
+
+/*******************************************************************************
  * \brief Wrapper around cufftSetStream.
  ******************************************************************************/
 static inline void offload_fftSetStream(offload_fftHandle plan,

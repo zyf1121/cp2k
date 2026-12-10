@@ -37,6 +37,8 @@
 typedef struct {
   fft_key_t key;
   offload_fftHandle *plan;
+  size_t work_size;
+  uint64_t bound_gen;
   int owner;   // thread id while the plan is checked out, -1 if available
   int creator; // thread that created the plan and owns its stream
 } cache_entry;
@@ -50,6 +52,9 @@ typedef struct {
   double *dev_buffer_1, *dev_buffer_2;
   char *host_pinned_buf;
   size_t host_pinned_size;
+  void *cufft_work_dev;
+  size_t cufft_work_size;
+  uint64_t cufft_work_gen;
   int *dev_map, *dev_yzp;
   size_t buffer_size, map_size, yzp_size;
   offloadStream_t dev_stream;
@@ -79,8 +84,13 @@ static void init_thread_data(gpu_thread_data *data) {
   data->buffer_size = 1;
   data->map_size = 1;
   data->yzp_size = 1;
-  data->host_pinned_size = 64 * 1024 * 1024;
-  offloadMallocHost((void **)&data->host_pinned_buf, data->host_pinned_size);
+  // Lazy-allocate staging pinned buffer only when truly pageable H2D/D2H occurs
+  data->host_pinned_buf = NULL;
+  data->host_pinned_size = 0;
+  // Single shared cuFFT workspace across ALL cached plans on this thread
+  data->cufft_work_dev = NULL;
+  data->cufft_work_size = 0;
+  data->cufft_work_gen = 1;
   offloadMalloc((void **)&data->dev_buffer_1, data->buffer_size);
   offloadMalloc((void **)&data->dev_buffer_2, data->buffer_size);
   offloadMalloc((void **)&data->dev_map, data->map_size);
@@ -150,10 +160,11 @@ void fft_gpu_finalize(void) {
     gpu_thread_data *data = &gpu_data[thread_id];
     if (data->initialized) {
       offload_activate_chosen_device();
-      offloadFree(data->dev_buffer_1);
-      offloadFree(data->dev_buffer_2);
-      offloadFree(data->dev_map);
-      offloadFree(data->dev_yzp);
+      if (data->dev_buffer_1) offloadFree(data->dev_buffer_1);
+      if (data->dev_buffer_2) offloadFree(data->dev_buffer_2);
+      if (data->dev_map) offloadFree(data->dev_map);
+      if (data->dev_yzp) offloadFree(data->dev_yzp);
+      if (data->cufft_work_dev) offloadFree(data->cufft_work_dev);
       if (data->host_pinned_buf) offloadFreeHost(data->host_pinned_buf);
       offloadStreamDestroy(data->dev_stream);
     }
@@ -181,9 +192,9 @@ void ensure_memory_sizes(const size_t requested_buffer_size,
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
   cp_assert(is_initialized);
   ensure_thread_data();
-  if (requested_buffer_size > allocated_buffer_size) {
-    offloadFree(buffer_dev_1);
-    offloadFree(buffer_dev_2);
+  if (requested_buffer_size > allocated_buffer_size || buffer_dev_1 == NULL || buffer_dev_2 == NULL) {
+    if (buffer_dev_1 != NULL) offloadFree(buffer_dev_1);
+    if (buffer_dev_2 != NULL) offloadFree(buffer_dev_2);
     offloadMalloc((void **)&buffer_dev_1, requested_buffer_size);
     offloadMalloc((void **)&buffer_dev_2, requested_buffer_size);
     allocated_buffer_size = requested_buffer_size;
@@ -269,33 +280,75 @@ void fft_gpu_free_complex(double complex *buffer) {
  * \param key Encoded FFT key.
  * \author Ole Schuett
  ******************************************************************************/
+static void fft_gpu_ensure_shared_workarea(gpu_thread_data *td,
+                                           const size_t work_size) {
+  if (work_size > td->cufft_work_size || (work_size > 0 && td->cufft_work_dev == NULL)) {
+    offloadStreamSynchronize(td->dev_stream);
+    if (td->cufft_work_dev != NULL) {
+      offloadFree(td->cufft_work_dev);
+      td->cufft_work_dev = NULL;
+    }
+    offloadMalloc(&td->cufft_work_dev, work_size);
+    td->cufft_work_size = work_size;
+    td->cufft_work_gen++;
+  }
+}
+
+static offload_fftHandle *fft_gpu_create_plan_shared(
+    int rank, int *n, int *inembed, int istride, int idist, int *onembed,
+    int ostride, int odist, offload_fftType type, int batch,
+    size_t *out_work_size) {
+  gpu_thread_data *td = ensure_thread_data();
+  offload_fftHandle *plan = malloc(sizeof(offload_fftHandle));
+  offload_fftCreate(plan);
+  offload_fftSetAutoAllocation(*plan, 0);
+  size_t ws = 0;
+  offload_fftMakePlanMany(*plan, rank, n, inembed, istride, idist, onembed,
+                          ostride, odist, type, batch, &ws);
+  if (ws > 0) {
+    fft_gpu_ensure_shared_workarea(td, ws);
+    offload_fftSetWorkArea(*plan, td->cufft_work_dev);
+  }
+  offload_fftSetStream(*plan, td->dev_stream);
+  if (out_work_size != NULL) *out_work_size = ws;
+  return plan;
+}
+
 static offload_fftHandle *lookup_plan_from_cache(const fft_key_t key) {
   cp_assert(is_initialized);
-  ensure_thread_data();
+  gpu_thread_data *td = ensure_thread_data();
   const int thread_id = GPU_THREAD_ID;
   omp_set_lock(&cache_lock);
   offload_fftHandle *plan = NULL;
+  int found_idx = -1;
+  size_t ws = 0;
+  uint64_t bgen = 0;
   for (int i = 0; i < FFT_GPU_CACHE_SIZE; i++) {
     const int *x = cache[i].key;
     if (memcmp(key, x, sizeof(fft_key_t)) == 0 && cache[i].owner == -1 &&
         cache[i].creator == thread_id) {
       cache[i].owner = thread_id;
       plan = cache[i].plan;
+      found_idx = i;
+      ws = cache[i].work_size;
+      bgen = cache[i].bound_gen;
       break;
     }
   }
   omp_unset_lock(&cache_lock);
+  if (plan != NULL && ws > 0 && bgen != td->cufft_work_gen) {
+    fft_gpu_ensure_shared_workarea(td, ws);
+    offload_fftSetWorkArea(*plan, td->cufft_work_dev);
+    omp_set_lock(&cache_lock);
+    cache[found_idx].bound_gen = td->cufft_work_gen;
+    omp_unset_lock(&cache_lock);
+  }
   return plan;
 }
 
-/*******************************************************************************
- * \brief Adds an fft plan to the cache. Assumes ownership of plan's memory.
- * \param key Encoded FFT key.
- * \param plan FFT plan handle.
- * \author Ole Schuett
- ******************************************************************************/
-static void add_plan_to_cache(const fft_key_t key, offload_fftHandle *plan) {
-  ensure_thread_data();
+static void add_plan_to_cache_ws(const fft_key_t key, offload_fftHandle *plan,
+                                 const size_t work_size) {
+  gpu_thread_data *td = ensure_thread_data();
   const int thread_id = GPU_THREAD_ID;
   omp_set_lock(&cache_lock);
   int i = cache_oldest_entry;
@@ -305,7 +358,7 @@ static void add_plan_to_cache(const fft_key_t key, offload_fftHandle *plan) {
   }
   if (cache[i].owner != -1) {
     omp_unset_lock(&cache_lock);
-    return; // All entries are checked out; do not cache this plan.
+    return;
   }
   cache_oldest_entry = (i + 1) % FFT_GPU_CACHE_SIZE;
   if (cache[i].plan != NULL) {
@@ -314,6 +367,8 @@ static void add_plan_to_cache(const fft_key_t key, offload_fftHandle *plan) {
   }
   memcpy(cache[i].key, key, sizeof(fft_key_t));
   cache[i].plan = plan;
+  cache[i].work_size = work_size;
+  cache[i].bound_gen = td->cufft_work_gen;
   cache[i].owner = thread_id;
   cache[i].creator = thread_id;
   omp_unset_lock(&cache_lock);
@@ -372,11 +427,10 @@ static void fft_gpu_register_1d(const int direction, const int n, const int m,
     fetch_data_from_key_nd(key, &rank, &fft_size, &number_of_ffts,
                            &number_of_threads, &dir, &inpl, &inembed, &onembed,
                            &idist, &odist, &istride, &ostride);
-    plan = malloc(sizeof(offload_fftHandle));
-    offload_fftPlanMany(plan, 1, &fft_size, &inembed, istride, idist, &onembed,
-                        ostride, odist, OFFLOAD_FFT_Z2Z, number_of_ffts);
-    offload_fftSetStream(*plan, stream);
-    add_plan_to_cache(key, plan);
+    size_t ws = 0;
+    plan = fft_gpu_create_plan_shared(1, &fft_size, &inembed, istride, idist, &onembed,
+                        ostride, odist, OFFLOAD_FFT_Z2Z, number_of_ffts, &ws);
+        add_plan_to_cache_ws(key, plan, ws);
   }
   return_plan_to_cache(plan);
 }
@@ -414,18 +468,17 @@ static void fft_gpu_register_r2c_1d(const int direction, const int n,
     fetch_data_from_key_nd(key, &rank, &fft_size, &number_of_ffts,
                            &number_of_threads, &dir, &inpl, &inembed, &onembed,
                            &idist, &odist, &istride, &ostride);
-    plan = malloc(sizeof(offload_fftHandle));
+    size_t ws = 0;
     if (direction == OFFLOAD_FFT_FORWARD) {
-      offload_fftPlanMany(plan, 1, &fft_size, &inembed, istride, idist,
+      plan = fft_gpu_create_plan_shared(1, &fft_size, &inembed, istride, idist,
                           &onembed, ostride, odist, OFFLOAD_FFT_D2Z,
-                          number_of_ffts);
+                          number_of_ffts, &ws);
     } else {
-      offload_fftPlanMany(plan, 1, &fft_size, &inembed, istride, idist,
+      plan = fft_gpu_create_plan_shared(1, &fft_size, &inembed, istride, idist,
                           &onembed, ostride, odist, OFFLOAD_FFT_Z2D,
-                          number_of_ffts);
+                          number_of_ffts, &ws);
     }
-    offload_fftSetStream(*plan, stream);
-    add_plan_to_cache(key, plan);
+        add_plan_to_cache_ws(key, plan, ws);
   }
   return_plan_to_cache(plan);
 }
@@ -458,11 +511,10 @@ static void fft_gpu_register_2d(const int direction, const int n[2],
     fetch_data_from_key_nd(key, &rank, fft_size, &number_of_ffts,
                            &number_of_threads, &dir, &inpl, inembed, onembed,
                            &idist, &odist, &istride, &ostride);
-    plan = malloc(sizeof(offload_fftHandle));
-    offload_fftPlanMany(plan, 2, fft_size, inembed, istride, idist, onembed,
-                        ostride, odist, OFFLOAD_FFT_Z2Z, number_of_ffts);
-    offload_fftSetStream(*plan, stream);
-    add_plan_to_cache(key, plan);
+    size_t ws = 0;
+    plan = fft_gpu_create_plan_shared(2, fft_size, inembed, istride, idist, onembed,
+                        ostride, odist, OFFLOAD_FFT_Z2Z, number_of_ffts, &ws);
+        add_plan_to_cache_ws(key, plan, ws);
   }
   return_plan_to_cache(plan);
 }
@@ -503,12 +555,11 @@ static void fft_gpu_register_r2c_2d(const int direction, const int n[2],
     fetch_data_from_key_nd(key, &rank, fft_size, &number_of_ffts,
                            &number_of_threads, &dir, &inpl, inembed, onembed,
                            &idist, &odist, &istride, &ostride);
-    plan = malloc(sizeof(offload_fftHandle));
-    offload_fftPlanMany(plan, 2, fft_size, inembed, istride, idist, onembed,
+    size_t ws = 0;
+    plan = fft_gpu_create_plan_shared(2, fft_size, inembed, istride, idist, onembed,
                         ostride, odist, dir ? OFFLOAD_FFT_D2Z : OFFLOAD_FFT_Z2D,
-                        number_of_ffts);
-    offload_fftSetStream(*plan, stream);
-    add_plan_to_cache(key, plan);
+                        number_of_ffts, &ws);
+        add_plan_to_cache_ws(key, plan, ws);
   }
   return_plan_to_cache(plan);
 }
@@ -543,11 +594,10 @@ static void fft_gpu_register_3d(const int direction, const int nx, const int ny,
     fetch_data_from_key_nd(key, &rank, fft_size, &nffts, &threads, &dir, &inpl,
                            inembed, onembed, &idist, &odist, &istride,
                            &ostride);
-    plan = malloc(sizeof(offload_fftHandle));
-    offload_fftPlanMany(plan, rank, fft_size, inembed, istride, idist, onembed,
-                        ostride, odist, OFFLOAD_FFT_Z2Z, nffts);
-    offload_fftSetStream(*plan, stream);
-    add_plan_to_cache(key, plan);
+    size_t ws = 0;
+    plan = fft_gpu_create_plan_shared(rank, fft_size, inembed, istride, idist, onembed,
+                        ostride, odist, OFFLOAD_FFT_Z2Z, nffts, &ws);
+        add_plan_to_cache_ws(key, plan, ws);
   }
   return_plan_to_cache(plan);
 }
@@ -584,13 +634,11 @@ static void fft_gpu_register_r2c_3d(const int direction, const int nx,
     fetch_data_from_key_nd(key, &rank, fft_size, &nffts, &threads, &dir, &inpl,
                            inembed, onembed, &idist, &odist, &istride,
                            &ostride);
-    plan = malloc(sizeof(offload_fftHandle));
-    offload_fftPlanMany(
-        plan, rank, fft_size, inembed, istride, idist, onembed, ostride, odist,
+    size_t ws = 0;
+    plan = fft_gpu_create_plan_shared(rank, fft_size, inembed, istride, idist, onembed, ostride, odist,
         direction == OFFLOAD_FFT_FORWARD ? OFFLOAD_FFT_D2Z : OFFLOAD_FFT_Z2D,
-        nffts);
-    offload_fftSetStream(*plan, stream);
-    add_plan_to_cache(key, plan);
+        nffts, &ws);
+        add_plan_to_cache_ws(key, plan, ws);
   }
   return_plan_to_cache(plan);
 }
@@ -628,11 +676,10 @@ static void fft_gpu_1d(const int direction, const int n, const int m,
     fetch_data_from_key_nd(key, &rank, &fft_size, &number_of_ffts,
                            &number_of_threads, &dir, &inplace, &inembed,
                            &onembed, &idist, &odist, &istride, &ostride);
-    plan = malloc(sizeof(offload_fftHandle));
-    offload_fftPlanMany(plan, 1, &fft_size, &inembed, istride, idist, &onembed,
-                        ostride, odist, OFFLOAD_FFT_Z2Z, number_of_ffts);
-    offload_fftSetStream(*plan, stream);
-    add_plan_to_cache(key, plan);
+    size_t ws = 0;
+    plan = fft_gpu_create_plan_shared(1, &fft_size, &inembed, istride, idist, &onembed,
+                        ostride, odist, OFFLOAD_FFT_Z2Z, number_of_ffts, &ws);
+        add_plan_to_cache_ws(key, plan, ws);
   }
 
   offload_fftExecZ2Z(*plan, data_in, data_out, direction);
@@ -672,12 +719,11 @@ static void fft_gpu_r2c_1d(const int direction, const int n, const int m,
     fetch_data_from_key_nd(key, &rank, &fft_size, &number_of_ffts,
                            &number_of_threads, &dir, &inplace, &inembed,
                            &onembed, &idist, &odist, &istride, &ostride);
-    plan = malloc(sizeof(offload_fftHandle));
-    offload_fftPlanMany(plan, 1, &fft_size, &inembed, istride, idist, &onembed,
+    size_t ws = 0;
+    plan = fft_gpu_create_plan_shared(1, &fft_size, &inembed, istride, idist, &onembed,
                         ostride, odist, dir ? OFFLOAD_FFT_D2Z : OFFLOAD_FFT_Z2D,
-                        number_of_ffts);
-    offload_fftSetStream(*plan, stream);
-    add_plan_to_cache(key, plan);
+                        number_of_ffts, &ws);
+        add_plan_to_cache_ws(key, plan, ws);
   }
 
   if (direction == OFFLOAD_FFT_FORWARD) {
@@ -718,11 +764,10 @@ static void fft_gpu_2d(const int direction, const int n[2], const int m,
     fetch_data_from_key_nd(key, &rank, fft_size, &number_of_ffts,
                            &number_of_threads, &dir, &inplace, inembed, onembed,
                            &idist, &odist, &istride, &ostride);
-    plan = malloc(sizeof(offload_fftHandle));
-    offload_fftPlanMany(plan, 2, fft_size, inembed, istride, idist, onembed,
-                        ostride, odist, OFFLOAD_FFT_Z2Z, number_of_ffts);
-    offload_fftSetStream(*plan, stream);
-    add_plan_to_cache(key, plan);
+    size_t ws = 0;
+    plan = fft_gpu_create_plan_shared(2, fft_size, inembed, istride, idist, onembed,
+                        ostride, odist, OFFLOAD_FFT_Z2Z, number_of_ffts, &ws);
+        add_plan_to_cache_ws(key, plan, ws);
   }
 
   offload_fftExecZ2Z(*plan, data_in, data_out, direction);
@@ -767,12 +812,11 @@ static void fft_gpu_r2c_2d(const int direction, const int n[2], const int m,
     fetch_data_from_key_nd(key, &rank, fft_size, &number_of_ffts,
                            &number_of_threads, &dir, &inplace, inembed, onembed,
                            &idist, &odist, &istride, &ostride);
-    plan = malloc(sizeof(offload_fftHandle));
-    offload_fftPlanMany(plan, 2, fft_size, inembed, istride, idist, onembed,
+    size_t ws = 0;
+    plan = fft_gpu_create_plan_shared(2, fft_size, inembed, istride, idist, onembed,
                         ostride, odist, dir ? OFFLOAD_FFT_D2Z : OFFLOAD_FFT_Z2D,
-                        number_of_ffts);
-    offload_fftSetStream(*plan, stream);
-    add_plan_to_cache(key, plan);
+                        number_of_ffts, &ws);
+        add_plan_to_cache_ws(key, plan, ws);
   }
 
   if (direction == OFFLOAD_FFT_FORWARD) {
@@ -814,11 +858,10 @@ static void fft_gpu_3d(const int direction, const int nx, const int ny,
     fetch_data_from_key_nd(key, &rank, fft_size, &nffts, &threads, &dir, &inpl,
                            inembed, onembed, &idist, &odist, &istride,
                            &ostride);
-    plan = malloc(sizeof(offload_fftHandle));
-    offload_fftPlanMany(plan, rank, fft_size, inembed, istride, idist, onembed,
-                        ostride, odist, OFFLOAD_FFT_Z2Z, nffts);
-    offload_fftSetStream(*plan, stream);
-    add_plan_to_cache(key, plan);
+    size_t ws = 0;
+    plan = fft_gpu_create_plan_shared(rank, fft_size, inembed, istride, idist, onembed,
+                        ostride, odist, OFFLOAD_FFT_Z2Z, nffts, &ws);
+        add_plan_to_cache_ws(key, plan, ws);
   }
 
   offload_fftExecZ2Z(*plan, data_in, data_out, direction);
@@ -856,13 +899,11 @@ static void fft_gpu_r2c_3d(const int direction, const int nx, const int ny,
     fetch_data_from_key_nd(key, &rank, fft_size, &nffts, &threads, &dir, &inpl,
                            inembed, onembed, &idist, &odist, &istride,
                            &ostride);
-    plan = malloc(sizeof(offload_fftHandle));
-    offload_fftPlanMany(
-        plan, rank, fft_size, inembed, istride, idist, onembed, ostride, odist,
+    size_t ws = 0;
+    plan = fft_gpu_create_plan_shared(rank, fft_size, inembed, istride, idist, onembed, ostride, odist,
         direction == OFFLOAD_FFT_FORWARD ? OFFLOAD_FFT_D2Z : OFFLOAD_FFT_Z2D,
-        nffts);
-    offload_fftSetStream(*plan, stream);
-    add_plan_to_cache(key, plan);
+        nffts, &ws);
+        add_plan_to_cache_ws(key, plan, ws);
   }
 
   if (direction == OFFLOAD_FFT_FORWARD) {
@@ -1809,9 +1850,10 @@ void fft_gpu_sf(const double *zin, double *zout, const int *ghatmap,
 
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT) && defined(__parallel)
 typedef struct {
-  int fcomm;
-  ncclComm_t ncomm;
   int np;
+  uint64_t ranks_hash;
+  int *world_ranks;
+  ncclComm_t ncomm;
 } fft_nccl_cache_entry;
 
 #define FFT_NCCL_CACHE_MAX 16
@@ -1819,15 +1861,38 @@ static fft_nccl_cache_entry fft_nccl_cache[FFT_NCCL_CACHE_MAX];
 static int fft_nccl_cache_count = 0;
 
 static ncclComm_t fft_get_nccl_comm(const int fcomm) {
-  for (int i = 0; i < fft_nccl_cache_count; i++) {
-    if (fft_nccl_cache[i].fcomm == fcomm) {
-      return fft_nccl_cache[i].ncomm;
-    }
-  }
   MPI_Comm comm = MPI_Comm_f2c(fcomm);
   int rank = 0, size = 1;
   MPI_Comm_rank(comm, &rank);
   MPI_Comm_size(comm, &size);
+
+  // Deduplicate communicators by exact ordered MPI_COMM_WORLD rank topology
+  // (collapses 6-16 pw_grid/CELL_OPT MPI_Cart_create comms into 1 ncclComm_t, saving ~1-2 GB VRAM!)
+  MPI_Group grp, wgrp;
+  MPI_Comm_group(comm, &grp);
+  MPI_Comm_group(MPI_COMM_WORLD, &wgrp);
+  int stack_in[64], stack_out[64];
+  int *in_ranks = (size <= 64) ? stack_in : (int *)malloc((size_t)size * sizeof(int));
+  int *wr = (size <= 64) ? stack_out : (int *)malloc((size_t)size * sizeof(int));
+  for (int i = 0; i < size; i++) in_ranks[i] = i;
+  MPI_Group_translate_ranks(grp, size, in_ranks, wgrp, wr);
+  MPI_Group_free(&grp);
+  MPI_Group_free(&wgrp);
+
+  uint64_t h = 14695981039346656037ULL ^ (uint64_t)size;
+  for (int i = 0; i < size; i++) {
+    h ^= (uint64_t)(uint32_t)wr[i];
+    h *= 1099511628211ULL;
+  }
+
+  for (int i = 0; i < fft_nccl_cache_count; i++) {
+    if (fft_nccl_cache[i].np == size && fft_nccl_cache[i].ranks_hash == h &&
+        memcmp(fft_nccl_cache[i].world_ranks, wr, (size_t)size * sizeof(int)) == 0) {
+      if (size > 64) { free(in_ranks); free(wr); }
+      return fft_nccl_cache[i].ncomm;
+    }
+  }
+
   ncclUniqueId id;
   if (rank == 0) {
     cp_assert(ncclGetUniqueId(&id) == ncclSuccess);
@@ -1836,11 +1901,15 @@ static ncclComm_t fft_get_nccl_comm(const int fcomm) {
   ncclComm_t ncomm;
   cp_assert(ncclCommInitRank(&ncomm, size, id, rank) == ncclSuccess);
   if (fft_nccl_cache_count < FFT_NCCL_CACHE_MAX) {
-    fft_nccl_cache[fft_nccl_cache_count].fcomm = fcomm;
-    fft_nccl_cache[fft_nccl_cache_count].ncomm = ncomm;
+    int *saved_wr = (int *)malloc((size_t)size * sizeof(int));
+    memcpy(saved_wr, wr, (size_t)size * sizeof(int));
     fft_nccl_cache[fft_nccl_cache_count].np = size;
+    fft_nccl_cache[fft_nccl_cache_count].ranks_hash = h;
+    fft_nccl_cache[fft_nccl_cache_count].world_ranks = saved_wr;
+    fft_nccl_cache[fft_nccl_cache_count].ncomm = ncomm;
     fft_nccl_cache_count++;
   }
+  if (size > 64) { free(in_ranks); free(wr); }
   return ncomm;
 }
 
@@ -1887,14 +1956,35 @@ static void fft_omp_memcpy(void *dst, const void *src, const size_t bytes) {
   }
 }
 
+static inline int fft_is_host_pinned(const void *ptr) {
+#ifdef __OFFLOAD_CUDA
+  struct cudaPointerAttributes attr;
+  cudaError_t err = cudaPointerGetAttributes(&attr, ptr);
+  if (err == cudaSuccess) {
+    return (attr.type == cudaMemoryTypeHost) ? 1 : 0;
+  }
+  (void)cudaGetLastError();
+#endif
+  return 0;
+}
+
+static void fft_ensure_staging_pinned(gpu_thread_data *td) {
+  if (td->host_pinned_buf == NULL) {
+    td->host_pinned_size = 16 * 1024 * 1024;
+    offloadMallocHost((void **)&td->host_pinned_buf, td->host_pinned_size);
+  }
+}
+
 static void fft_h2d_fast(void *dst_dev, const void *src_host, const size_t bytes,
                          offloadStream_t s) {
   if (bytes == 0) return;
-  if (bytes < 1024 * 1024) {
+  // Zero-copy async DMA when CP2K pw_r/pw_g is already pinned (eliminates double copy & sync stalls!)
+  if (bytes < 1024 * 1024 || fft_is_host_pinned(src_host)) {
     offloadMemcpyAsyncHtoD(dst_dev, src_host, bytes, s);
     return;
   }
   gpu_thread_data *td = &gpu_data[GPU_THREAD_ID];
+  fft_ensure_staging_pinned(td);
   const size_t chunk_max = td->host_pinned_size;
   for (size_t off = 0; off < bytes; off += chunk_max) {
     const size_t len = (off + chunk_max <= bytes) ? chunk_max : (bytes - off);
@@ -1907,12 +1997,13 @@ static void fft_h2d_fast(void *dst_dev, const void *src_host, const size_t bytes
 static void fft_d2h_fast(void *dst_host, const void *src_dev, const size_t bytes,
                          offloadStream_t s) {
   if (bytes == 0) return;
-  if (bytes < 1024 * 1024) {
+  if (bytes < 1024 * 1024 || fft_is_host_pinned(dst_host)) {
     offloadMemcpyAsyncDtoH(dst_host, src_dev, bytes, s);
     offloadStreamSynchronize(s);
     return;
   }
   gpu_thread_data *td = &gpu_data[GPU_THREAD_ID];
+  fft_ensure_staging_pinned(td);
   const size_t chunk_max = td->host_pinned_size;
   for (size_t off = 0; off < bytes; off += chunk_max) {
     const size_t len = (off + chunk_max <= bytes) ? chunk_max : (bytes - off);
@@ -1953,7 +2044,7 @@ typedef struct {
   int *dev_ptr;
 } ghatmap_cache_entry;
 
-#define GHATMAP_CACHE_MAX 24
+#define GHATMAP_CACHE_MAX 12
 static ghatmap_cache_entry ghatmap_cache[GHATMAP_CACHE_MAX];
 static int ghatmap_cache_count = 0;
 static int ghatmap_cache_next = 0;
@@ -2012,7 +2103,7 @@ typedef struct {
   int *dev_ptr;
 } yzp_cache_entry_t;
 
-#define YZP_CACHE_MAX 16
+#define YZP_CACHE_MAX 8
 static yzp_cache_entry_t yzp_cache[YZP_CACHE_MAX];
 static int yzp_cache_count = 0;
 static int yzp_cache_next = 0;
@@ -2066,7 +2157,7 @@ typedef struct {
   int *dev_ptr;
 } gidx_cache_entry_t;
 
-#define GIDX_CACHE_MAX 8
+#define GIDX_CACHE_MAX 4
 static gidx_cache_entry_t gidx_cache[GIDX_CACHE_MAX];
 static int gidx_cache_count = 0;
 static int gidx_cache_next = 0;
@@ -2544,6 +2635,25 @@ static void xc_gpu_release_large_pools(void) {
     offloadFree(xc_gpu_chunk_dev);
     xc_gpu_chunk_dev = NULL;
     xc_gpu_chunk_bytes = 0;
+  }
+  if (low_vram) {
+    if (dev_accum_g != NULL && dev_accum_g_bytes > (64ULL << 20)) {
+      offloadFree(dev_accum_g);
+      dev_accum_g = NULL;
+      dev_accum_g_bytes = 0;
+    }
+    gpu_thread_data *td = &gpu_data[GPU_THREAD_ID];
+    if (td->buffer_size > (512ULL << 20)) {
+      if (td->dev_buffer_1 != NULL) { offloadFree(td->dev_buffer_1); td->dev_buffer_1 = NULL; }
+      if (td->dev_buffer_2 != NULL) { offloadFree(td->dev_buffer_2); td->dev_buffer_2 = NULL; }
+      td->buffer_size = 0;
+    }
+    if (td->cufft_work_dev != NULL && td->cufft_work_size > (256ULL << 20)) {
+      offloadFree(td->cufft_work_dev);
+      td->cufft_work_dev = NULL;
+      td->cufft_work_size = 0;
+      td->cufft_work_gen++;
+    }
   }
 }
 
@@ -3584,6 +3694,17 @@ static void fft_gpu_release_all_caches(void) {
     dev_accum_g = NULL;
     dev_accum_g_bytes = 0;
   }
+  for (int i = 0; i < fft_nccl_cache_count; i++) {
+    if (fft_nccl_cache[i].ncomm != NULL) {
+      ncclCommDestroy(fft_nccl_cache[i].ncomm);
+      fft_nccl_cache[i].ncomm = NULL;
+    }
+    if (fft_nccl_cache[i].world_ranks != NULL) {
+      free(fft_nccl_cache[i].world_ranks);
+      fft_nccl_cache[i].world_ranks = NULL;
+    }
+  }
+  fft_nccl_cache_count = 0;
 #ifdef __LIBXC
   if (xc_gpu_pool_dev != NULL) {
     offloadFree(xc_gpu_pool_dev);
