@@ -252,6 +252,78 @@ void fft_gpu_launch_acc_ig(const double *in_g, double *acc_g,
   pw_acc_ig<<<numBlocks, threadsPerBlock, 0, stream>>>(in_g, acc_g, g_vec, idir, ngpts);
 }
 
+__global__ void pw_mul_ig_otf(const double *__restrict__ in_g,
+                              double *__restrict__ out_g,
+                              const int *__restrict__ ghatmap,
+                              const int *__restrict__ yzp_my,
+                              const int nx_glob, const int ny, const int nz,
+                              const double b0, const double b1, const double b2,
+                              const int ngpts) {
+  const size_t ig = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+  if (ig >= (size_t)ngpts) return;
+  const int pos = ghatmap[ig];
+  const int iray = pos / nx_glob;
+  const int l_fft = pos - iray * nx_glob;
+  const int iy_fft = yzp_my[2 * iray] - 1;
+  const int iz_fft = yzp_my[2 * iray + 1] - 1;
+  const int l = (l_fft <= (nx_glob - 1) / 2) ? l_fft : (l_fft - nx_glob);
+  const int m = (iy_fft <= (ny - 1) / 2) ? iy_fft : (iy_fft - ny);
+  const int n = (iz_fft <= (nz - 1) / 2) ? iz_fft : (iz_fft - nz);
+  const double gv = (double)l * b0 + (double)m * b1 + (double)n * b2;
+  const double re = in_g[2 * ig];
+  const double im = in_g[2 * ig + 1];
+  out_g[2 * ig]     = -gv * im;
+  out_g[2 * ig + 1] =  gv * re;
+}
+
+void fft_gpu_launch_mul_ig_otf(const double *in_g, double *out_g,
+                               const int *ghatmap, const int *yzp_my,
+                               const int nx_glob, const int ny, const int nz,
+                               const double b0, const double b1, const double b2,
+                               const int ngpts, offloadStream_t stream) {
+  if (ngpts <= 0) return;
+  const int threadsPerBlock = 256;
+  const int numBlocks = (ngpts + threadsPerBlock - 1) / threadsPerBlock;
+  pw_mul_ig_otf<<<numBlocks, threadsPerBlock, 0, stream>>>(
+      in_g, out_g, ghatmap, yzp_my, nx_glob, ny, nz, b0, b1, b2, ngpts);
+}
+
+__global__ void pw_acc_ig_otf(const double *__restrict__ in_g,
+                              double *__restrict__ acc_g,
+                              const int *__restrict__ ghatmap,
+                              const int *__restrict__ yzp_my,
+                              const int nx_glob, const int ny, const int nz,
+                              const double b0, const double b1, const double b2,
+                              const int ngpts) {
+  const size_t ig = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+  if (ig >= (size_t)ngpts) return;
+  const int pos = ghatmap[ig];
+  const int iray = pos / nx_glob;
+  const int l_fft = pos - iray * nx_glob;
+  const int iy_fft = yzp_my[2 * iray] - 1;
+  const int iz_fft = yzp_my[2 * iray + 1] - 1;
+  const int l = (l_fft <= (nx_glob - 1) / 2) ? l_fft : (l_fft - nx_glob);
+  const int m = (iy_fft <= (ny - 1) / 2) ? iy_fft : (iy_fft - ny);
+  const int n = (iz_fft <= (nz - 1) / 2) ? iz_fft : (iz_fft - nz);
+  const double gv = (double)l * b0 + (double)m * b1 + (double)n * b2;
+  const double re = in_g[2 * ig];
+  const double im = in_g[2 * ig + 1];
+  acc_g[2 * ig]     -= gv * im;
+  acc_g[2 * ig + 1] += gv * re;
+}
+
+void fft_gpu_launch_acc_ig_otf(const double *in_g, double *acc_g,
+                               const int *ghatmap, const int *yzp_my,
+                               const int nx_glob, const int ny, const int nz,
+                               const double b0, const double b1, const double b2,
+                               const int ngpts, offloadStream_t stream) {
+  if (ngpts <= 0) return;
+  const int threadsPerBlock = 256;
+  const int numBlocks = (ngpts + threadsPerBlock - 1) / threadsPerBlock;
+  pw_acc_ig_otf<<<numBlocks, threadsPerBlock, 0, stream>>>(
+      in_g, acc_g, ghatmap, yzp_my, nx_glob, ny, nz, b0, b1, b2, ngpts);
+}
+
 
 __device__ __forceinline__ void libxc_c2_max_dev(
     const double a, const double b, double *val, double *f0, double *f1,

@@ -2411,6 +2411,134 @@ static size_t cached_gvec_bytes = 0;
 static uint64_t cached_gvec_hash = 0;
 static double *cached_gvec_dev = NULL;
 
+typedef struct {
+  int valid;
+  int my_rk;
+  double b[3][3];
+} gvec_otf_t;
+
+static void fft_fit_gvec_otf(gvec_otf_t *otf, const double *g_vec,
+                             const int *ghatmap, const int *yzp,
+                             const int nx_glob, const int ny, const int nz,
+                             const int nm, const int ngpts, const int fcomm) {
+  otf->valid = 0;
+  otf->my_rk = 0;
+  if (ngpts < 4 || nx_glob <= 0 || ny <= 0 || nz <= 0 || nm <= 0) return;
+  MPI_Comm_rank(MPI_Comm_f2c(fcomm), &otf->my_rk);
+  const int *yzp_my = yzp + 2 * (size_t)nm * (size_t)otf->my_rk;
+  const int hx = (nx_glob - 1) / 2;
+  const int hy = (ny - 1) / 2;
+  const int hz = (nz - 1) / 2;
+  double A[3][3], Y[3][3];
+  int found = 0;
+  const int step = (ngpts > 4096) ? (ngpts / 2048) : 1;
+  for (int ig = 0; ig < ngpts && found < 3; ig += step) {
+    const int pos = ghatmap[ig];
+    if (pos < 0) continue;
+    const int iray = pos / nx_glob;
+    const int l_fft = pos - iray * nx_glob;
+    if (iray < 0 || iray >= nm) continue;
+    const int iy_fft = yzp_my[2 * iray] - 1;
+    const int iz_fft = yzp_my[2 * iray + 1] - 1;
+    const double l = (double)((l_fft <= hx) ? l_fft : (l_fft - nx_glob));
+    const double m = (double)((iy_fft <= hy) ? iy_fft : (iy_fft - ny));
+    const double n = (double)((iz_fft <= hz) ? iz_fft : (iz_fft - nz));
+    if (l == 0.0 && m == 0.0 && n == 0.0) continue;
+    if (found == 1) {
+      const double cx = A[0][1] * n - A[0][2] * m;
+      const double cy = A[0][2] * l - A[0][0] * n;
+      const double cz = A[0][0] * m - A[0][1] * l;
+      if (cx * cx + cy * cy + cz * cz < 0.5) continue;
+    } else if (found == 2) {
+      const double det =
+          A[0][0] * (A[1][1] * n - A[1][2] * m) -
+          A[0][1] * (A[1][0] * n - A[1][2] * l) +
+          A[0][2] * (A[1][0] * m - A[1][1] * l);
+      if (fabs(det) < 0.5) continue;
+    }
+    A[found][0] = l; A[found][1] = m; A[found][2] = n;
+    Y[found][0] = g_vec[3 * (size_t)ig + 0];
+    Y[found][1] = g_vec[3 * (size_t)ig + 1];
+    Y[found][2] = g_vec[3 * (size_t)ig + 2];
+    found++;
+  }
+  if (found < 3) return;
+  const double det =
+      A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1]) -
+      A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0]) +
+      A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+  const double inv_det = 1.0 / det;
+  double invA[3][3];
+  invA[0][0] =  (A[1][1] * A[2][2] - A[1][2] * A[2][1]) * inv_det;
+  invA[0][1] = -(A[0][1] * A[2][2] - A[0][2] * A[2][1]) * inv_det;
+  invA[0][2] =  (A[0][1] * A[1][2] - A[0][2] * A[1][1]) * inv_det;
+  invA[1][0] = -(A[1][0] * A[2][2] - A[1][2] * A[2][0]) * inv_det;
+  invA[1][1] =  (A[0][0] * A[2][2] - A[0][2] * A[2][0]) * inv_det;
+  invA[1][2] = -(A[0][0] * A[1][2] - A[0][2] * A[1][0]) * inv_det;
+  invA[2][0] =  (A[1][0] * A[2][1] - A[1][1] * A[2][0]) * inv_det;
+  invA[2][1] = -(A[0][0] * A[2][1] - A[0][1] * A[2][0]) * inv_det;
+  invA[2][2] =  (A[0][0] * A[1][1] - A[0][1] * A[1][0]) * inv_det;
+  for (int d = 0; d < 3; d++) {
+    for (int j = 0; j < 3; j++) {
+      otf->b[d][j] = invA[j][0] * Y[0][d] + invA[j][1] * Y[1][d] + invA[j][2] * Y[2][d];
+    }
+  }
+  const int nchk = (ngpts < 64) ? ngpts : 64;
+  for (int k = 0; k < nchk; k++) {
+    const size_t ig = (size_t)k * (size_t)ngpts / (size_t)nchk;
+    const int pos = ghatmap[ig];
+    if (pos < 0) return;
+    const int iray = pos / nx_glob;
+    const int l_fft = pos - iray * nx_glob;
+    if (iray < 0 || iray >= nm) return;
+    const int iy_fft = yzp_my[2 * iray] - 1;
+    const int iz_fft = yzp_my[2 * iray + 1] - 1;
+    const double l = (double)((l_fft <= hx) ? l_fft : (l_fft - nx_glob));
+    const double m = (double)((iy_fft <= hy) ? iy_fft : (iy_fft - ny));
+    const double n = (double)((iz_fft <= hz) ? iz_fft : (iz_fft - nz));
+    for (int d = 0; d < 3; d++) {
+      const double pred = l * otf->b[d][0] + m * otf->b[d][1] + n * otf->b[d][2];
+      const double ref  = g_vec[3 * ig + (size_t)d];
+      if (fabs(pred - ref) > 1e-11 * (1.0 + fabs(ref))) return;
+    }
+  }
+  otf->valid = 1;
+}
+
+static inline void fft_mul_ig_dispatch(const double *in_g, double *out_g,
+                                       const gvec_otf_t *otf, const double *d_gvec,
+                                       const int *d_gmap, const int *d_yzp,
+                                       const int nx_glob, const int ny, const int nz,
+                                       const int nm, const int idir, const int ngpts,
+                                       offloadStream_t s) {
+  if (otf->valid) {
+    fft_gpu_launch_mul_ig_otf(in_g, out_g, d_gmap,
+                              d_yzp + 2 * (size_t)nm * (size_t)otf->my_rk,
+                              nx_glob, ny, nz,
+                              otf->b[idir][0], otf->b[idir][1], otf->b[idir][2],
+                              ngpts, s);
+  } else {
+    fft_gpu_launch_mul_ig(in_g, out_g, d_gvec, idir, ngpts, s);
+  }
+}
+
+static inline void fft_acc_ig_dispatch(const double *in_g, double *acc_g,
+                                       const gvec_otf_t *otf, const double *d_gvec,
+                                       const int *d_gmap, const int *d_yzp,
+                                       const int nx_glob, const int ny, const int nz,
+                                       const int nm, const int idir, const int ngpts,
+                                       offloadStream_t s) {
+  if (otf->valid) {
+    fft_gpu_launch_acc_ig_otf(in_g, acc_g, d_gmap,
+                              d_yzp + 2 * (size_t)nm * (size_t)otf->my_rk,
+                              nx_glob, ny, nz,
+                              otf->b[idir][0], otf->b[idir][1], otf->b[idir][2],
+                              ngpts, s);
+  } else {
+    fft_gpu_launch_acc_ig(in_g, acc_g, d_gvec, idir, ngpts, s);
+  }
+}
+
 static const double *fft_get_cached_gvec(const double *host_gvec,
                                          const size_t bytes,
                                          offloadStream_t s) {
@@ -2474,7 +2602,9 @@ void fft_gpu_xc_pw_divergence_200_c(
   const int *d_yzp_c = fft_get_cached_yzp(yzp, nray, yzp_ints, np, stream);
 
   const int *d_gmap_fwd = (ngpts > 0) ? fft_get_cached_ghatmap(ghatmap, sizeof(int) * (size_t)ngpts, stream) : ghatmap_dev;
-  const double *d_gvec = (ngpts > 0) ? fft_get_cached_gvec(g_vec, 3 * sizeof(double) * (size_t)ngpts, stream) : NULL;
+  gvec_otf_t gvec_otf;
+  fft_fit_gvec_otf(&gvec_otf, g_vec, ghatmap, yzp, nx_glob, ny, nz, nm, ngpts, fcomm);
+  const double *d_gvec = (ngpts > 0 && !gvec_otf.valid) ? fft_get_cached_gvec(g_vec, 3 * sizeof(double) * (size_t)ngpts, stream) : NULL;
   double *d_acc = (ngpts > 0) ? fft_ensure_accum_g(2 * sizeof(double) * (size_t)ngpts) : NULL;
   if (ngpts > 0) {
     offloadMemsetAsync(d_acc, 0, 2 * sizeof(double) * (size_t)ngpts, stream);
@@ -2501,7 +2631,8 @@ void fft_gpu_xc_pw_divergence_200_c(
                  mmax, nx_glob, buffer_dev_2, buffer_dev_1);
       fft_gpu_launch_gather(buffer_dev_2, buffer_dev_1, fwd_scale, ngpts, d_gmap_fwd, stream);
       // Accumulate d_acc += i * g[idir] * buffer_dev_2 directly on GPU!
-      fft_gpu_launch_acc_ig(buffer_dev_2, d_acc, d_gvec, idir, ngpts, stream);
+      fft_acc_ig_dispatch(buffer_dev_2, d_acc, &gvec_otf, d_gvec, d_gmap_fwd, d_yzp_c,
+                          nx_glob, ny, nz, nm, idir, ngpts, stream);
     }
   }
 
@@ -2561,7 +2692,9 @@ void fft_gpu_xc_pw_gradient_200_c(
   const int *d_yzp_c = fft_get_cached_yzp(yzp, nray, yzp_ints, np, stream);
 
   const int *d_gmap_bwd = (ngpts > 0) ? fft_get_cached_ghatmap(ghatmap, sizeof(int) * (size_t)nmaps * (size_t)ngpts, stream) : ghatmap_dev;
-  const double *d_gvec = (ngpts > 0) ? fft_get_cached_gvec(g_vec, 3 * sizeof(double) * (size_t)ngpts, stream) : NULL;
+  gvec_otf_t gvec_otf;
+  fft_fit_gvec_otf(&gvec_otf, g_vec, ghatmap, yzp, nx_glob, ny, nz, nm, ngpts, fcomm);
+  const double *d_gvec = (ngpts > 0 && !gvec_otf.valid) ? fft_get_cached_gvec(g_vec, 3 * sizeof(double) * (size_t)ngpts, stream) : NULL;
   double *d_in_g = (ngpts > 0) ? fft_ensure_accum_g(2 * sizeof(double) * (size_t)ngpts) : NULL;
   if (ngpts > 0) {
     fft_h2d_fast(d_in_g, zin, 2 * sizeof(double) * (size_t)ngpts, stream);
@@ -2570,7 +2703,8 @@ void fft_gpu_xc_pw_gradient_200_c(
   double *douts[3] = {dout0, dout1, dout2};
   for (int idir = 0; idir < 3; idir++) {
     if (nx_glob > 0 && ngpts > 0) {
-      fft_gpu_launch_mul_ig(d_in_g, buffer_dev_1, d_gvec, idir, ngpts, stream);
+      fft_mul_ig_dispatch(d_in_g, buffer_dev_1, &gvec_otf, d_gvec, d_gmap_bwd, d_yzp_c,
+                          nx_glob, ny, nz, nm, idir, ngpts, stream);
       offloadMemsetAsync(buffer_dev_2, 0, 2 * sizeof(double) * nrpts_s, stream);
       fft_gpu_launch_scatter(buffer_dev_2, buffer_dev_1, 1.0, ngpts, nmaps, d_gmap_bwd, stream);
       fft_gpu_1d(OFFLOAD_FFT_INVERSE, nx_glob, mmax, false, true,
@@ -2749,7 +2883,7 @@ void fft_gpu_xc_mgga_fused_200_c(
 
   const int n_arrays = 2 + (has_grad ? 4 : 0) + (has_tau ? 2 : 0);
   const size_t main_bytes = (nrpts_loc > 0) ? ((size_t)n_arrays * sizeof(double) * nrpts_loc) : sizeof(double);
-  const size_t chunk_sz = 4194304; // 4M points = 32 MB per chunk buffer
+  const size_t chunk_sz = 2097152; // 4M points = 32 MB per chunk buffer
   const size_t chunk_eff = (nrpts_loc > 0 && nrpts_loc < chunk_sz) ? nrpts_loc : chunk_sz;
   const size_t chunk_bytes = (8 * chunk_eff + 8) * sizeof(double);
   xc_gpu_ensure_pools(main_bytes, chunk_bytes);
@@ -2789,11 +2923,13 @@ void fft_gpu_xc_mgga_fused_200_c(
   const double *d_gvec = NULL;
   const int *d_yzp = NULL;
   double *d_acc_g = NULL;
+  gvec_otf_t gvec_otf = {0, 0, {{0}}};
 
   if (has_grad) {
     d_yzp = fft_get_cached_yzp(yzp, nray, yzp_ints, np, stream);
     d_gmap = (ngpts > 0) ? fft_get_cached_ghatmap(ghatmap, sizeof(int) * (size_t)nmaps * (size_t)ngpts, stream) : ghatmap_dev;
-    d_gvec = (ngpts > 0) ? fft_get_cached_gvec(g_vec, 3 * sizeof(double) * (size_t)ngpts, stream) : NULL;
+    fft_fit_gvec_otf(&gvec_otf, g_vec, ghatmap, yzp, nx_glob, ny, nz, nm, ngpts, fcomm);
+    d_gvec = (ngpts > 0 && !gvec_otf.valid) ? fft_get_cached_gvec(g_vec, 3 * sizeof(double) * (size_t)ngpts, stream) : NULL;
     d_acc_g = (ngpts > 0) ? fft_ensure_accum_g(2 * sizeof(double) * (size_t)ngpts) : NULL;
 
     // Stage A: GPU-resident gradient drho[0..2] from rho_g (ZERO D2H)
@@ -2802,7 +2938,8 @@ void fft_gpu_xc_mgga_fused_200_c(
     }
     for (int idir = 0; idir < 3; idir++) {
       if (nx_glob > 0 && ngpts > 0) {
-        fft_gpu_launch_mul_ig(d_acc_g, buffer_dev_1, d_gvec, idir, ngpts, stream);
+        fft_mul_ig_dispatch(d_acc_g, buffer_dev_1, &gvec_otf, d_gvec, d_gmap, d_yzp,
+                            nx_glob, ny, nz, nm, idir, ngpts, stream);
         offloadMemsetAsync(buffer_dev_2, 0, 2 * sizeof(double) * nrpts_s, stream);
         fft_gpu_launch_scatter(buffer_dev_2, buffer_dev_1, 1.0, ngpts, nmaps, d_gmap, stream);
         fft_gpu_1d(OFFLOAD_FFT_INVERSE, nx_glob, mmax, false, true,
@@ -2912,7 +3049,8 @@ void fft_gpu_xc_mgga_fused_200_c(
         fft_gpu_1d(OFFLOAD_FFT_FORWARD, nx_glob, mmax, true, false,
                    mmax, nx_glob, buffer_dev_1, buffer_dev_2);
         fft_gpu_launch_gather(buffer_dev_1, buffer_dev_2, scale_fwd, ngpts, d_gmap, stream);
-        fft_gpu_launch_acc_ig(buffer_dev_1, d_acc_g, d_gvec, idir, ngpts, stream);
+        fft_acc_ig_dispatch(buffer_dev_1, d_acc_g, &gvec_otf, d_gvec, d_gmap, d_yzp,
+                            nx_glob, ny, nz, nm, idir, ngpts, stream);
       }
     }
     if (nx_glob > 0 && ngpts > 0) {
@@ -3002,7 +3140,7 @@ void fft_gpu_xc_mgga_fused_gspace_200_c(
   // IN-PLACE RKS pool: rho/vrho(1) + drho/F(3) + tau/vtau(1) = ONLY 5 arrays (-37.5% VRAM!)
   const int n_arrays = 1 + (has_grad ? 3 : 0) + (has_tau ? 1 : 0);
   const size_t main_bytes = (nrpts_loc > 0) ? ((size_t)n_arrays * sizeof(double) * nrpts_loc) : sizeof(double);
-  const size_t chunk_sz = 4194304;
+  const size_t chunk_sz = 2097152;
   const size_t chunk_eff = (nrpts_loc > 0 && nrpts_loc < chunk_sz) ? nrpts_loc : chunk_sz;
   const size_t chunk_bytes = (11 * chunk_eff + 16) * sizeof(double);
   xc_gpu_ensure_pools(main_bytes, chunk_bytes);
@@ -3039,7 +3177,9 @@ void fft_gpu_xc_mgga_fused_gspace_200_c(
 
   const int *d_yzp = fft_get_cached_yzp(yzp, nray, yzp_ints, np, stream);
   const int *d_gmap = (ngpts > 0) ? fft_get_cached_ghatmap(ghatmap, sizeof(int) * (size_t)nmaps * (size_t)ngpts, stream) : ghatmap_dev;
-  const double *d_gvec = (ngpts > 0) ? fft_get_cached_gvec(g_vec, 3 * sizeof(double) * (size_t)ngpts, stream) : NULL;
+  gvec_otf_t gvec_otf;
+  fft_fit_gvec_otf(&gvec_otf, g_vec, ghatmap, yzp, nx_glob, ny, nz, nm, ngpts, fcomm);
+  const double *d_gvec = (ngpts > 0 && !gvec_otf.valid) ? fft_get_cached_gvec(g_vec, 3 * sizeof(double) * (size_t)ngpts, stream) : NULL;
   double *d_acc_g = (ngpts > 0) ? fft_ensure_accum_g(2 * sizeof(double) * (size_t)ngpts) : NULL;
   const int use_coarse = (ng_coarse > 0 && gidx != NULL) ? 1 : 0;
   const int *d_gidx = use_coarse ? fft_get_cached_gidx(gidx, sizeof(int) * (size_t)ng_coarse, stream) : NULL;
@@ -3078,7 +3218,8 @@ void fft_gpu_xc_mgga_fused_gspace_200_c(
   if (has_grad) {
     for (int idir = 0; idir < 3; idir++) {
       if (nx_glob > 0 && ngpts > 0) {
-        fft_gpu_launch_mul_ig(d_acc_g, buffer_dev_1, d_gvec, idir, ngpts, stream);
+        fft_mul_ig_dispatch(d_acc_g, buffer_dev_1, &gvec_otf, d_gvec, d_gmap, d_yzp,
+                            nx_glob, ny, nz, nm, idir, ngpts, stream);
         offloadMemsetAsync(buffer_dev_2, 0, 2 * sizeof(double) * nrpts_s, stream);
         fft_gpu_launch_scatter(buffer_dev_2, buffer_dev_1, 1.0, ngpts, nmaps, d_gmap, stream);
         fft_gpu_1d(OFFLOAD_FFT_INVERSE, nx_glob, mmax, false, true,
@@ -3220,7 +3361,8 @@ void fft_gpu_xc_mgga_fused_gspace_200_c(
         fft_gpu_1d(OFFLOAD_FFT_FORWARD, nx_glob, mmax, true, false,
                    mmax, nx_glob, buffer_dev_1, buffer_dev_2);
         fft_gpu_launch_gather(buffer_dev_1, buffer_dev_2, scale_fwd, ngpts, d_gmap, stream);
-        fft_gpu_launch_acc_ig(buffer_dev_1, d_acc_g, d_gvec, idir, ngpts, stream);
+        fft_acc_ig_dispatch(buffer_dev_1, d_acc_g, &gvec_otf, d_gvec, d_gmap, d_yzp,
+                            nx_glob, ny, nz, nm, idir, ngpts, stream);
       }
     }
   }
@@ -3435,7 +3577,9 @@ void fft_gpu_xc_mgga_fused_uks_gspace_200_c(
 
   const int *d_yzp = fft_get_cached_yzp(yzp, nray, yzp_ints, np, stream);
   const int *d_gmap = (ngpts > 0) ? fft_get_cached_ghatmap(ghatmap, sizeof(int) * (size_t)nmaps * (size_t)ngpts, stream) : ghatmap_dev;
-  const double *d_gvec = (ngpts > 0) ? fft_get_cached_gvec(g_vec, 3 * sizeof(double) * (size_t)ngpts, stream) : NULL;
+  gvec_otf_t gvec_otf;
+  fft_fit_gvec_otf(&gvec_otf, g_vec, ghatmap, yzp, nx_glob, ny, nz, nm, ngpts, fcomm);
+  const double *d_gvec = (ngpts > 0 && !gvec_otf.valid) ? fft_get_cached_gvec(g_vec, 3 * sizeof(double) * (size_t)ngpts, stream) : NULL;
   double *d_acc_g = (ngpts > 0) ? fft_ensure_accum_g(2 * sizeof(double) * (size_t)ngpts) : NULL;
   const int use_coarse = (ng_coarse > 0 && gidx != NULL) ? 1 : 0;
   const int *d_gidx = use_coarse ? fft_get_cached_gidx(gidx, sizeof(int) * (size_t)ng_coarse, stream) : NULL;
@@ -3479,7 +3623,8 @@ void fft_gpu_xc_mgga_fused_uks_gspace_200_c(
     if (has_grad) {
       for (int idir = 0; idir < 3; idir++) {
         if (nx_glob > 0 && ngpts > 0) {
-          fft_gpu_launch_mul_ig(d_acc_g, buffer_dev_1, d_gvec, idir, ngpts, stream);
+          fft_mul_ig_dispatch(d_acc_g, buffer_dev_1, &gvec_otf, d_gvec, d_gmap, d_yzp,
+                            nx_glob, ny, nz, nm, idir, ngpts, stream);
           offloadMemsetAsync(buffer_dev_2, 0, 2 * sizeof(double) * nrpts_s, stream);
           fft_gpu_launch_scatter(buffer_dev_2, buffer_dev_1, 1.0, ngpts, nmaps, d_gmap, stream);
           fft_gpu_1d(OFFLOAD_FFT_INVERSE, nx_glob, mmax, false, true,
@@ -3630,7 +3775,8 @@ void fft_gpu_xc_mgga_fused_uks_gspace_200_c(
           fft_gpu_1d(OFFLOAD_FFT_FORWARD, nx_glob, mmax, true, false,
                      mmax, nx_glob, buffer_dev_1, buffer_dev_2);
           fft_gpu_launch_gather(buffer_dev_1, buffer_dev_2, scale_fwd, ngpts, d_gmap, stream);
-          fft_gpu_launch_acc_ig(buffer_dev_1, d_acc_g, d_gvec, idir, ngpts, stream);
+          fft_acc_ig_dispatch(buffer_dev_1, d_acc_g, &gvec_otf, d_gvec, d_gmap, d_yzp,
+                            nx_glob, ny, nz, nm, idir, ngpts, stream);
         }
       }
     }

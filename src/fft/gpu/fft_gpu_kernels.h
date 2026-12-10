@@ -64,6 +64,16 @@ void fft_gpu_launch_mul_ig(const double *in_g, double *out_g,
 void fft_gpu_launch_acc_ig(const double *in_g, double *acc_g,
                            const double *g_vec, const int idir, const int ngpts,
                            offloadStream_t stream);
+void fft_gpu_launch_mul_ig_otf(const double *in_g, double *out_g,
+                               const int *ghatmap, const int *yzp_my,
+                               const int nx_glob, const int ny, const int nz,
+                               const double b0, const double b1, const double b2,
+                               const int ngpts, offloadStream_t stream);
+void fft_gpu_launch_acc_ig_otf(const double *in_g, double *acc_g,
+                               const int *ghatmap, const int *yzp_my,
+                               const int nx_glob, const int ny, const int nz,
+                               const double b0, const double b1, const double b2,
+                               const int ngpts, offloadStream_t stream);
 
 void fft_gpu_launch_xc_prep_chunk(const double *rho, const double *gx,
                                   const double *gy, const double *gz,
