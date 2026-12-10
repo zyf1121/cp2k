@@ -149,8 +149,17 @@ CONTAINS
 
       ! Set the multiplicative factor fac (the fraction of exact exchange times the spin factor) for libGint
       CALL libGint_set_hf_fac(libGint_handle, fac)
-      ! Comunicate max gpu mem per mpi
-      CALL libGint_set_max_mem(libGint_handle, memory_parameter%max_memory)
+      ! Clamp GPU batch VRAM budget for 16 GB V100 safety:
+      !   MAX_MEMORY=0 -> 2048 MiB (fast batching), MAX_MEMORY>4096 -> 4096 MiB (avoid OOM)
+      BLOCK
+         INTEGER :: gpu_max_mem
+         IF (memory_parameter%max_memory <= 0) THEN
+            gpu_max_mem = 2048
+         ELSE
+            gpu_max_mem = MIN(MAX(memory_parameter%max_memory, 1024), 4096)
+         END IF
+         CALL libGint_set_max_mem(libGint_handle, gpu_max_mem)
+      END BLOCK
 
       ! Info about periodic cells and neighbouring cells
       do_pbc = do_periodic

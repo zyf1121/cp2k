@@ -2157,12 +2157,11 @@ void fft_gpu_r3dc1d_200_c(const double *din, double *zout, const int *ghatmap,
     if (do_prof) { offloadStreamSynchronize(stream); t2 = omp_get_wtime(); }
   }
 
-  // 2. GPU pack (buffer_dev_2 -> buffer_dev_1)
-  offloadMemcpyAsyncHtoD(yzp_dev, yzp, sizeof(int) * yzp_ints, stream);
-  offloadMemcpyAsyncHtoD(yzp_dev + yzp_ints, nray, sizeof(int) * (size_t)np, stream);
+  // 2. GPU pack (buffer_dev_2 -> buffer_dev_1) using content-fingerprinted cached yzp
+  const int *d_yzp = fft_get_cached_yzp(yzp, nray, yzp_ints, np, stream);
   if (nrpts_rr > 0) {
-    fft_gpu_launch_yz_to_x_pack(buffer_dev_2, buffer_dev_1, yzp_dev,
-                                yzp_dev + yzp_ints, ny, nz, nx_loc, nm, np, stream);
+    fft_gpu_launch_yz_to_x_pack(buffer_dev_2, buffer_dev_1, d_yzp,
+                                d_yzp + yzp_ints, ny, nz, nx_loc, nm, np, stream);
   }
   if (do_prof) { offloadStreamSynchronize(stream); t3 = omp_get_wtime(); }
   // 3. Async NCCL Alltoallv directly over NVLink on the same CUDA stream!
@@ -2240,12 +2239,11 @@ void fft_gpu_c1dr3d_200_c(const double *zin, double *dout, const int *ghatmap,
 
   // 3. Zero buffer_dev_1 + GPU unpack (buffer_dev_2 -> buffer_dev_1) + 2D FFT along y, z + complex->real + D2H
   if (nrpts_loc > 0) {
-    offloadMemcpyAsyncHtoD(yzp_dev, yzp, sizeof(int) * yzp_ints, stream);
-    offloadMemcpyAsyncHtoD(yzp_dev + yzp_ints, nray, sizeof(int) * (size_t)np, stream);
+    const int *d_yzp = fft_get_cached_yzp(yzp, nray, yzp_ints, np, stream);
     offloadMemsetAsync(buffer_dev_1, 0, 2 * sizeof(double) * nrpts_loc, stream);
     if (nrpts_rr > 0) {
-      fft_gpu_launch_x_to_yz_unpack(buffer_dev_2, buffer_dev_1, yzp_dev,
-                                    yzp_dev + yzp_ints, ny, nz, nx_loc, nm, np, stream);
+      fft_gpu_launch_x_to_yz_unpack(buffer_dev_2, buffer_dev_1, d_yzp,
+                                    d_yzp + yzp_ints, ny, nz, nx_loc, nm, np, stream);
     }
     fft_gpu_1d(OFFLOAD_FFT_INVERSE, ny, nx_loc * nz, false, true,
                ny, nx_loc * nz, buffer_dev_1, buffer_dev_2);
@@ -2530,12 +2528,19 @@ static void xc_gpu_release_large_pools(void) {
     }
     init = 1;
   }
-  if (xc_gpu_pool_bytes > keep_limit_bytes && xc_gpu_pool_dev != NULL) {
+  int low_vram = 0;
+#ifdef __OFFLOAD_CUDA
+  size_t free_mem = 0, total_mem = 0;
+  if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess) {
+    if (free_mem < (4ULL << 30)) low_vram = 1;
+  }
+#endif
+  if ((low_vram || xc_gpu_pool_bytes > keep_limit_bytes) && xc_gpu_pool_dev != NULL) {
     offloadFree(xc_gpu_pool_dev);
     xc_gpu_pool_dev = NULL;
     xc_gpu_pool_bytes = 0;
   }
-  if (xc_gpu_chunk_bytes > (128ULL << 20) && xc_gpu_chunk_dev != NULL) {
+  if ((low_vram || xc_gpu_chunk_bytes > (256ULL << 20)) && xc_gpu_chunk_dev != NULL) {
     offloadFree(xc_gpu_chunk_dev);
     xc_gpu_chunk_dev = NULL;
     xc_gpu_chunk_bytes = 0;
@@ -2832,42 +2837,43 @@ void fft_gpu_xc_mgga_fused_gspace_200_c(
   const size_t yzp_ints = 2 * (size_t)nm * (size_t)np;
   (void)map_bytes; ensure_memory_sizes(buf_bytes, sizeof(int));
 
-  const int n_arrays = 2 + (has_grad ? 4 : 0) + (has_tau ? 2 : 0);
+  // IN-PLACE RKS pool: rho/vrho(1) + drho/F(3) + tau/vtau(1) = ONLY 5 arrays (-37.5% VRAM!)
+  const int n_arrays = 1 + (has_grad ? 3 : 0) + (has_tau ? 1 : 0);
   const size_t main_bytes = (nrpts_loc > 0) ? ((size_t)n_arrays * sizeof(double) * nrpts_loc) : sizeof(double);
   const size_t chunk_sz = 4194304;
   const size_t chunk_eff = (nrpts_loc > 0 && nrpts_loc < chunk_sz) ? nrpts_loc : chunk_sz;
-  const size_t chunk_bytes = (8 * chunk_eff + 16) * sizeof(double);
+  const size_t chunk_bytes = (11 * chunk_eff + 16) * sizeof(double);
   xc_gpu_ensure_pools(main_bytes, chunk_bytes);
 
   double *p_cur = xc_gpu_pool_dev;
   double *d_rho = p_cur; p_cur += nrpts_loc;
-  double *d_vrho = p_cur; p_cur += nrpts_loc;
   double *d_drho[3] = {NULL, NULL, NULL};
-  double *d_vsigma = NULL;
   if (has_grad) {
     d_drho[0] = p_cur; p_cur += nrpts_loc;
     d_drho[1] = p_cur; p_cur += nrpts_loc;
     d_drho[2] = p_cur; p_cur += nrpts_loc;
-    d_vsigma = p_cur; p_cur += nrpts_loc;
   }
   double *d_tau = NULL;
-  double *d_vtau = NULL;
   if (has_tau) {
     d_tau = p_cur; p_cur += nrpts_loc;
-    d_vtau = p_cur; p_cur += nrpts_loc;
   }
+  double *d_vrho = d_rho;
+  double *d_vtau = d_tau;
 
   double *c_cur = xc_gpu_chunk_dev;
-  double *d_c_sigma = c_cur; c_cur += chunk_eff;
-  double *d_c_tau_p = c_cur; c_cur += chunk_eff;
-  double *d_c_lapl  = c_cur; c_cur += chunk_eff;
-  double *d_c_zk    = c_cur; c_cur += chunk_eff;
-  double *d_c_vrho  = c_cur; c_cur += chunk_eff;
-  double *d_c_vsig  = c_cur; c_cur += chunk_eff;
-  double *d_c_vlapl = c_cur; c_cur += chunk_eff;
-  double *d_c_vtau  = c_cur; c_cur += chunk_eff;
-  double *d_exc_sum = c_cur;
-  double *d_vir6    = c_cur + 1;
+  double *d_c_sigma      = c_cur; c_cur += chunk_eff;
+  double *d_c_tau_p      = c_cur; c_cur += chunk_eff;
+  double *d_c_lapl       = c_cur; c_cur += chunk_eff;
+  double *d_c_zk         = c_cur; c_cur += chunk_eff;
+  double *d_c_vrho       = c_cur; c_cur += chunk_eff;
+  double *d_c_vsig       = c_cur; c_cur += chunk_eff;
+  double *d_c_vlapl      = c_cur; c_cur += chunk_eff;
+  double *d_c_vtau       = c_cur; c_cur += chunk_eff;
+  double *d_c_vrho_acc   = c_cur; c_cur += chunk_eff;
+  double *d_c_vsigma_acc = c_cur; c_cur += chunk_eff;
+  double *d_c_vtau_acc   = c_cur; c_cur += chunk_eff;
+  double *d_exc_sum      = c_cur;
+  double *d_vir6         = c_cur + 1;
 
   const int *d_yzp = fft_get_cached_yzp(yzp, nray, yzp_ints, np, stream);
   const int *d_gmap = (ngpts > 0) ? fft_get_cached_ghatmap(ghatmap, sizeof(int) * (size_t)nmaps * (size_t)ngpts, stream) : ghatmap_dev;
@@ -2967,20 +2973,15 @@ void fft_gpu_xc_mgga_fused_gspace_200_c(
     }
   }
 
-  // Stage B: Zero accumulators
+  // Stage B: Zero scalar accumulators + lapl
   if (nrpts_loc > 0) {
-    offloadMemsetAsync(d_vrho, 0, sizeof(double) * nrpts_loc, stream);
-    if (has_grad) offloadMemsetAsync(d_vsigma, 0, sizeof(double) * nrpts_loc, stream);
-    if (has_tau) {
-      offloadMemsetAsync(d_vtau, 0, sizeof(double) * nrpts_loc, stream);
-      offloadMemsetAsync(d_c_lapl, 0, sizeof(double) * chunk_eff, stream);
-    }
+    if (has_tau) offloadMemsetAsync(d_c_lapl, 0, sizeof(double) * chunk_eff, stream);
     offloadMemsetAsync(d_exc_sum, 0, 7 * sizeof(double), stream);
   }
   offloadStreamSynchronize(stream);
   if (do_prof) t2 = omp_get_wtime();
 
-  // Stage C: Chunked CUDA LibXC on default stream (0)
+  // Stage C+D_scale: IN-PLACE chunked CUDA LibXC + scale_drho + virial (5 main arrays!)
   if (nrpts_loc > 0) {
     xc_func_type *funcs[XC_GPU_FUNC_CACHE_MAX];
     for (int f = 0; f < nfuncs; f++) {
@@ -2988,6 +2989,10 @@ void fft_gpu_xc_mgga_fused_gspace_200_c(
     }
     for (size_t off = 0; off < nrpts_loc; off += chunk_eff) {
       const size_t nb = (off + chunk_eff <= nrpts_loc) ? chunk_eff : (nrpts_loc - off);
+      offloadMemsetAsync(d_c_vrho_acc, 0, sizeof(double) * nb, NULL);
+      if (has_grad) offloadMemsetAsync(d_c_vsigma_acc, 0, sizeof(double) * nb, NULL);
+      if (has_tau) offloadMemsetAsync(d_c_vtau_acc, 0, sizeof(double) * nb, NULL);
+
       fft_gpu_launch_xc_prep_chunk(
           d_rho + off,
           has_grad ? (d_drho[0] + off) : NULL,
@@ -3011,25 +3016,30 @@ void fft_gpu_xc_mgga_fused_gspace_200_c(
         fft_gpu_launch_xc_accum_chunk(
             d_rho + off, d_c_sigma, has_tau ? (d_tau + off) : NULL,
             d_c_zk, d_c_vrho, d_c_vsig, d_c_vtau,
-            d_vrho + off, has_grad ? (d_vsigma + off) : NULL,
-            has_tau ? (d_vtau + off) : NULL,
+            d_c_vrho_acc, has_grad ? d_c_vsigma_acc : NULL,
+            has_tau ? d_c_vtau_acc : NULL,
             d_exc_sum, fam, func_scales[f], rho_cutoff, tau_cutoff, (int)nb, NULL);
+      }
+
+      if (has_grad) {
+        fft_gpu_launch_xc_scale_drho(d_drho[0] + off, d_drho[1] + off, d_drho[2] + off,
+                                     d_c_vsigma_acc, drho_cutoff,
+                                     compute_virial ? d_vir6 : NULL, (int)nb, NULL);
+      }
+      offloadMemcpyAsyncDtoD(d_rho + off, d_c_vrho_acc, sizeof(double) * nb, NULL);
+      if (has_tau) {
+        offloadMemcpyAsyncDtoD(d_tau + off, d_c_vtau_acc, sizeof(double) * nb, NULL);
       }
     }
     offloadStreamSynchronize(NULL);
   }
   if (do_prof) t3 = omp_get_wtime();
 
-  // Stage D: Accumulate divergence directly in G-space (d_acc_g) + optional virial
+  // Stage D: Accumulate divergence directly in G-space (d_acc_g)
   if (ngpts > 0) {
     offloadMemsetAsync(d_acc_g, 0, 2 * sizeof(double) * (size_t)ngpts, stream);
   }
   if (has_grad) {
-    if (nrpts_loc > 0) {
-      fft_gpu_launch_xc_scale_drho(d_drho[0], d_drho[1], d_drho[2], d_vsigma,
-                                   drho_cutoff, compute_virial ? d_vir6 : NULL,
-                                   (int)nrpts_loc, stream);
-    }
     for (int idir = 0; idir < 3; idir++) {
       if (nrpts_loc > 0) {
         fft_gpu_launch_real_to_complex(d_drho[idir], buffer_dev_1, (int)nrpts_loc, stream);

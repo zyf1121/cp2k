@@ -4914,6 +4914,16 @@ CONTAINS
                func_ids(nf) = fid_c; func_fams(nf) = 0; func_scales(nf) = sc
             END IF
             CYCLE
+         ELSE IF (TRIM(fname) == "VWN") THEN
+            CALL section_vals_val_get(xc_fun, "scale", r_val=sc)
+            fid_c = xc_f03_functional_get_number("LDA_C_VWN")
+            IF (fid_c <= 0) RETURN
+            IF (ABS(sc) > 0.0_dp) THEN
+               nf = nf + 1
+               IF (nf > max_funcs) RETURN
+               func_ids(nf) = fid_c; func_fams(nf) = 0; func_scales(nf) = sc
+            END IF
+            CYCLE
          END IF
 
          SELECT CASE (TRIM(fname))
