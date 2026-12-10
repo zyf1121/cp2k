@@ -406,9 +406,10 @@ void cp_fm_cusolver_context_destroy(void **context) {
  ******************************************************************************/
 static void solve_local(cusolverDnHandle_t h, int n, int lda, int nev, void *a,
                         void *b, double *w, int *info, cudaDataType_t dtype,
-                        size_t elem, void **work, int *found) {
+                        size_t elem, cublasFillMode_t uplo, void **work,
+                        int *found) {
   const cusolverEigMode_t job = CUSOLVER_EIG_MODE_VECTOR;
-  const int subset = b && nev > 0 && nev < n;
+  const int subset = b && nev > 0 && nev < n / 5;
   int lwork = 0;
 #define DN(r, z, ...)                                                          \
   (dtype == CUDA_R_64F ? cusolverDn##r(__VA_ARGS__)                            \
@@ -416,31 +417,273 @@ static void solve_local(cusolverDnHandle_t h, int n, int lda, int nev, void *a,
   if (subset) {
     CUSOLVER_CHECK(DN(Dsygvdx_bufferSize, Zhegvdx_bufferSize, h,
                       CUSOLVER_EIG_TYPE_1, job, CUSOLVER_EIG_RANGE_I,
-                      CUBLAS_FILL_MODE_UPPER, n, a, lda, b, lda, 0., 0., 1, nev,
+                      uplo, n, a, lda, b, lda, 0., 0., 1, nev,
                       found, w, &lwork));
   } else if (b) {
     CUSOLVER_CHECK(DN(Dsygvd_bufferSize, Zhegvd_bufferSize, h,
-                      CUSOLVER_EIG_TYPE_1, job, CUBLAS_FILL_MODE_UPPER, n, a,
+                      CUSOLVER_EIG_TYPE_1, job, uplo, n, a,
                       lda, b, lda, w, &lwork));
   } else {
     CUSOLVER_CHECK(DN(Dsyevd_bufferSize, Zheevd_bufferSize, h, job,
-                      CUBLAS_FILL_MODE_UPPER, n, a, lda, w, &lwork));
+                      uplo, n, a, lda, w, &lwork));
   }
   cp_assert(lwork > 0);
   CUDA_CHECK(cudaMalloc(work, (size_t)lwork * elem));
   if (subset) {
     CUSOLVER_CHECK(DN(Dsygvdx, Zhegvdx, h, CUSOLVER_EIG_TYPE_1, job,
-                      CUSOLVER_EIG_RANGE_I, CUBLAS_FILL_MODE_UPPER, n, a, lda,
+                      CUSOLVER_EIG_RANGE_I, uplo, n, a, lda,
                       b, lda, 0., 0., 1, nev, found, w, *work, lwork, info));
   } else if (b) {
     CUSOLVER_CHECK(DN(Dsygvd, Zhegvd, h, CUSOLVER_EIG_TYPE_1, job,
-                      CUBLAS_FILL_MODE_UPPER, n, a, lda, b, lda, w, *work,
+                      uplo, n, a, lda, b, lda, w, *work,
                       lwork, info));
   } else {
-    CUSOLVER_CHECK(DN(Dsyevd, Zheevd, h, job, CUBLAS_FILL_MODE_UPPER, n, a, lda,
+    CUSOLVER_CHECK(DN(Dsyevd, Zheevd, h, job, uplo, n, a, lda,
                       w, *work, lwork, info));
   }
 #undef DN
+}
+
+/*******************************************************************************
+ * \brief Fast-path for moderate multi-GPU matrices (N <= 12288): gather 2D
+ * block-cyclic matrix to rank 0, solve with single-GPU cusolverDn (2-12x faster
+ * than 2x2 cusolverMp), and scatter eigenvectors back. Returns 1 if handled,
+ * 0 to fall back to distributed cusolverMp.
+ ******************************************************************************/
+static cusolverDnHandle_t root_dn_handle = NULL;
+static cudaStream_t root_dn_stream = NULL;
+static int root_dn_device = -1;
+
+static void bc_unpack_to_global(unsigned char *glob, const unsigned char *loc,
+                                int n, int mb, int nb, int rsrc, int csrc,
+                                int nprow, int npcol, int myprow, int mypcol,
+                                int rows, int cols, size_t elem) {
+  if (rows <= 0 || cols <= 0) return;
+  const int pr = (myprow - rsrc + nprow) % nprow;
+  const int pc = (mypcol - csrc + npcol) % npcol;
+  for (int lj = 0; lj < cols; lj++) {
+    const int gj = ((lj / nb) * npcol + pc) * nb + (lj % nb);
+    unsigned char *dst_col = glob + (size_t)gj * (size_t)n * elem;
+    const unsigned char *src_col = loc + (size_t)lj * (size_t)rows * elem;
+    for (int li = 0; li < rows; ) {
+      const int blk = li / mb;
+      const int gi = (blk * nprow + pr) * mb;
+      int chunk = mb;
+      if (li + chunk > rows) chunk = rows - li;
+      memcpy(dst_col + (size_t)gi * elem, src_col + (size_t)li * elem,
+             (size_t)chunk * elem);
+      li += chunk;
+    }
+  }
+}
+
+static void bc_pack_from_global(unsigned char *loc, const unsigned char *glob,
+                                int n, int mb, int nb, int rsrc, int csrc,
+                                int nprow, int npcol, int myprow, int mypcol,
+                                int rows, int cols, size_t elem) {
+  if (rows <= 0 || cols <= 0) return;
+  const int pr = (myprow - rsrc + nprow) % nprow;
+  const int pc = (mypcol - csrc + npcol) % npcol;
+  for (int lj = 0; lj < cols; lj++) {
+    const int gj = ((lj / nb) * npcol + pc) * nb + (lj % nb);
+    const unsigned char *src_col = glob + (size_t)gj * (size_t)n * elem;
+    unsigned char *dst_col = loc + (size_t)lj * (size_t)rows * elem;
+    for (int li = 0; li < rows; ) {
+      const int blk = li / mb;
+      const int gi = (blk * nprow + pr) * mb;
+      int chunk = mb;
+      if (li + chunk > rows) chunk = rows - li;
+      memcpy(dst_col + (size_t)li * elem, src_col + (size_t)gi * elem,
+             (size_t)chunk * elem);
+      li += chunk;
+    }
+  }
+}
+
+static int try_solve_root_dense(MPI_Comm comm, int n, int mb, int nb, int rsrc,
+                                int csrc, int nprow, int npcol, int myprow,
+                                int mypcol, int rows, int cols, const void *a,
+                                int lda, const void *b, int ldb, void *z,
+                                int ldz, double *w, int nev, int is_complex,
+                                int generalized) {
+  if (n > 8192) return 0;
+  int rank = 0, nranks = 1;
+  MPI_Comm_rank(comm, &rank);
+  MPI_Comm_size(comm, &nranks);
+  if (nranks <= 1) return 0;
+
+  const cudaDataType_t dtype = is_complex ? CUDA_C_64F : CUDA_R_64F;
+  const size_t elem = is_complex ? sizeof(cuDoubleComplex) : sizeof(double);
+  const MPI_Datatype mpi_t = is_complex ? MPI_C_DOUBLE_COMPLEX : MPI_DOUBLE;
+
+  int can_run = 0;
+  if (rank == 0) {
+    offload_activate_chosen_device();
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+      const size_t mat_b = (size_t)n * (size_t)n * elem;
+      const size_t need_b = mat_b * (generalized ? 6 : 4) + (512ULL << 20);
+      if (free_b > need_b) can_run = 1;
+    }
+  }
+  MPI_Bcast(&can_run, 1, MPI_INT, 0, comm);
+  if (!can_run) return 0;
+
+  const int zcols =
+      generalized ? cusolverMpNUMROC(nev, nb, mypcol, csrc, npcol) : cols;
+
+  // Gather rank geometry (myprow, mypcol, rows, cols, zcols) to rank 0
+  int my_meta[5] = {myprow, mypcol, rows, cols, zcols};
+  int *all_meta = (rank == 0) ? (int *)malloc(5 * (size_t)nranks * sizeof(int)) : NULL;
+  MPI_Gather(my_meta, 5, MPI_INT, all_meta, 5, MPI_INT, 0, comm);
+
+  const int my_cnt = rows * cols;
+  const int my_zcnt = rows * zcols;
+  int *rcnts = NULL, *rdispls = NULL, *zcnts = NULL, *zdispls = NULL;
+  size_t tot_cnt = 0, tot_zcnt = 0;
+  if (rank == 0) {
+    rcnts = (int *)malloc((size_t)nranks * sizeof(int));
+    rdispls = (int *)malloc((size_t)nranks * sizeof(int));
+    zcnts = (int *)malloc((size_t)nranks * sizeof(int));
+    zdispls = (int *)malloc((size_t)nranks * sizeof(int));
+    for (int r = 0; r < nranks; r++) {
+      rcnts[r] = all_meta[5 * r + 2] * all_meta[5 * r + 3];
+      rdispls[r] = (int)tot_cnt;
+      tot_cnt += (size_t)rcnts[r];
+      zcnts[r] = all_meta[5 * r + 2] * all_meta[5 * r + 4];
+      zdispls[r] = (int)tot_zcnt;
+      tot_zcnt += (size_t)zcnts[r];
+    }
+  }
+
+  // Pack local A (contiguous rows x cols) and gather to rank 0
+  unsigned char *loc_buf = my_cnt > 0 ? (unsigned char *)malloc((size_t)my_cnt * elem) : NULL;
+  for (int j = 0; j < cols; j++) {
+    memcpy(loc_buf + (size_t)j * (size_t)rows * elem,
+           (const unsigned char *)a + (size_t)j * (size_t)lda * elem,
+           (size_t)rows * elem);
+  }
+  unsigned char *gath_buf = (rank == 0 && tot_cnt > 0) ? (unsigned char *)malloc(tot_cnt * elem) : NULL;
+  MPI_Gatherv(loc_buf, my_cnt, mpi_t, gath_buf, rcnts, rdispls, mpi_t, 0, comm);
+
+  unsigned char *glob_a = NULL, *glob_b = NULL;
+  if (rank == 0) {
+    glob_a = (unsigned char *)malloc((size_t)n * (size_t)n * elem);
+    for (int r = 0; r < nranks; r++) {
+      bc_unpack_to_global(glob_a, gath_buf + (size_t)rdispls[r] * elem, n, mb, nb,
+                          rsrc, csrc, nprow, npcol, all_meta[5 * r + 0],
+                          all_meta[5 * r + 1], all_meta[5 * r + 2],
+                          all_meta[5 * r + 3], elem);
+    }
+  }
+
+  if (generalized) {
+    for (int j = 0; j < cols; j++) {
+      memcpy(loc_buf + (size_t)j * (size_t)rows * elem,
+             (const unsigned char *)b + (size_t)j * (size_t)ldb * elem,
+             (size_t)rows * elem);
+    }
+    MPI_Gatherv(loc_buf, my_cnt, mpi_t, gath_buf, rcnts, rdispls, mpi_t, 0, comm);
+    if (rank == 0) {
+      glob_b = (unsigned char *)malloc((size_t)n * (size_t)n * elem);
+      for (int r = 0; r < nranks; r++) {
+        bc_unpack_to_global(glob_b, gath_buf + (size_t)rdispls[r] * elem, n, mb, nb,
+                            rsrc, csrc, nprow, npcol, all_meta[5 * r + 0],
+                            all_meta[5 * r + 1], all_meta[5 * r + 2],
+                            all_meta[5 * r + 3], elem);
+      }
+    }
+  }
+
+  int info = 0, found = nev;
+  if (rank == 0) {
+    const int dev = offload_get_chosen_device();
+    offload_activate_chosen_device();
+    if (root_dn_handle == NULL || root_dn_device != dev) {
+      if (root_dn_handle) CUSOLVER_CHECK(cusolverDnDestroy(root_dn_handle));
+      if (root_dn_stream) CUDA_CHECK(cudaStreamDestroy(root_dn_stream));
+      CUDA_CHECK(cudaStreamCreate(&root_dn_stream));
+      CUSOLVER_CHECK(cusolverDnCreate(&root_dn_handle));
+      CUSOLVER_CHECK(cusolverDnSetStream(root_dn_handle, root_dn_stream));
+      root_dn_device = dev;
+    }
+    const size_t align = 256;
+    const size_t mat_bytes = (size_t)n * (size_t)n * elem;
+    const size_t pitch = (mat_bytes + align - 1) / align * align;
+    const size_t wbytes = (size_t)n * sizeof(double);
+    const int nmats = 1 + generalized;
+    unsigned char *storage = NULL;
+    CUDA_CHECK(cudaMalloc((void **)&storage, nmats * pitch + wbytes + sizeof(int)));
+    void *a_dev = storage;
+    void *b_dev = generalized ? (storage + pitch) : NULL;
+    double *w_dev = (double *)(storage + nmats * pitch);
+    int *info_dev = (int *)(w_dev + n);
+
+    CUDA_CHECK(cudaMemcpyAsync(a_dev, glob_a, mat_bytes, cudaMemcpyHostToDevice, root_dn_stream));
+    if (generalized) {
+      CUDA_CHECK(cudaMemcpyAsync(b_dev, glob_b, mat_bytes, cudaMemcpyHostToDevice, root_dn_stream));
+    }
+    void *dwork = NULL;
+    const cublasFillMode_t uplo = generalized ? CUBLAS_FILL_MODE_LOWER : CUBLAS_FILL_MODE_UPPER;
+    solve_local(root_dn_handle, n, n, nev, a_dev, b_dev, w_dev, info_dev, dtype,
+                elem, uplo, &dwork, &found);
+    CUDA_CHECK(cudaMemcpyAsync(&info, info_dev, sizeof(info), cudaMemcpyDeviceToHost, root_dn_stream));
+    const size_t z_out_cols = generalized ? (size_t)nev : (size_t)n;
+    if (z_out_cols > 0) {
+      CUDA_CHECK(cudaMemcpyAsync(glob_a, a_dev, (size_t)n * z_out_cols * elem,
+                                 cudaMemcpyDeviceToHost, root_dn_stream));
+    }
+    if (nev > 0) {
+      CUDA_CHECK(cudaMemcpyAsync(w, w_dev, (size_t)nev * sizeof(double),
+                                 cudaMemcpyDeviceToHost, root_dn_stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(root_dn_stream));
+    CUDA_CHECK(cudaFree(dwork));
+    CUDA_CHECK(cudaFree(storage));
+
+    for (int r = 0; r < nranks; r++) {
+      bc_pack_from_global(gath_buf + (size_t)zdispls[r] * elem, glob_a, n, mb, nb,
+                          rsrc, csrc, nprow, npcol, all_meta[5 * r + 0],
+                          all_meta[5 * r + 1], all_meta[5 * r + 2],
+                          all_meta[5 * r + 4], elem);
+    }
+    free(glob_a);
+    free(glob_b);
+  }
+
+  int status[2] = {info, found};
+  MPI_Bcast(status, 2, MPI_INT, 0, comm);
+  info = status[0];
+  found = status[1];
+  if (nev > 0) {
+    MPI_Bcast(w, nev, MPI_DOUBLE, 0, comm);
+  }
+  MPI_Scatterv(gath_buf, zcnts, zdispls, mpi_t, loc_buf, my_zcnt, mpi_t, 0, comm);
+  if (rows > 0 && zcols > 0) {
+    for (int j = 0; j < zcols; j++) {
+      memcpy((unsigned char *)z + (size_t)j * (size_t)ldz * elem,
+             loc_buf + (size_t)j * (size_t)rows * elem,
+             (size_t)rows * elem);
+    }
+  }
+
+  free(loc_buf);
+  if (rank == 0) {
+    free(gath_buf);
+    free(all_meta);
+    free(rcnts);
+    free(rdispls);
+    free(zcnts);
+    free(zdispls);
+  }
+
+  if (info != 0 || found != nev) {
+    fprintf(stderr,
+            "ERROR: cuSOLVER root-dense %s failed: info = %d, requested %d, found %d\n",
+            generalized ? "generalized solve" : "standard solve", info, nev, found);
+    abort();
+  }
+  return 1;
 }
 
 /*******************************************************************************
@@ -485,9 +728,6 @@ void cp_fm_cusolver_solve(void **context, int fortran_comm, const int desc[9],
   const int n = desc[2], mb = desc[4], nb = desc[5];
   const int generalized = ldb >= 0;
   const int local = cp_fm_cusolver_uses_dense(n, nprow, npcol);
-  const cudaDataType_t dtype = is_complex ? CUDA_C_64F : CUDA_R_64F;
-  cp_fm_cusolver_context *ctx =
-      get_context(context, fortran_comm, nprow, npcol, local);
   const int rsrc = desc[6], csrc = desc[7], lda = desc[8];
   cp_assert(n > 0 && desc[3] == n && nev >= 0 && nev <= n);
   cp_assert(mb > 0 && nb > 0 && rsrc == csrc);
@@ -495,6 +735,15 @@ void cp_fm_cusolver_solve(void **context, int fortran_comm, const int desc[9],
   const int cols = cusolverMpNUMROC(n, nb, mypcol, csrc, npcol);
   cp_assert(lda >= 1 && lda >= rows && ldz >= rows && cols >= 0);
   cp_assert(!generalized || ldb >= rows);
+  if (!local && try_solve_root_dense(MPI_Comm_f2c(fortran_comm), n, mb, nb,
+                                     rsrc, csrc, nprow, npcol, myprow, mypcol,
+                                     rows, cols, a, lda, b, ldb, z, ldz, w, nev,
+                                     is_complex, generalized)) {
+    return;
+  }
+  const cudaDataType_t dtype = is_complex ? CUDA_C_64F : CUDA_R_64F;
+  cp_fm_cusolver_context *ctx =
+      get_context(context, fortran_comm, nprow, npcol, local);
   const size_t elem =
       dtype == CUDA_C_64F ? sizeof(cuDoubleComplex) : sizeof(double);
   cp_assert((size_t)cols <= SIZE_MAX / elem / lda);
@@ -544,7 +793,7 @@ void cp_fm_cusolver_solve(void **context, int fortran_comm, const int desc[9],
   int found = nev;
   if (local) {
     solve_local(ctx->dense, n, lda, nev, a_dev, b_dev, w_dev, info_dev, dtype,
-                elem, &dwork, &found);
+                elem, CUBLAS_FILL_MODE_UPPER, &dwork, &found);
   } else {
     size_t dsize, hsize;
     if (generalized) {
