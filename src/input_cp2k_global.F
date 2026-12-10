@@ -359,6 +359,15 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
+      CALL keyword_create(keyword, __LOCATION__, name="EXTENDED_FFT_LENGTHS", &
+                          description="Deprecated keyword kept for backward compatibility; ignored in CP2K 2026.", &
+                          usage="EXTENDED_FFT_LENGTHS", &
+                          default_l_val=.FALSE., lone_keyword_l_val=.TRUE., &
+                          deprecation_notice="EXTENDED_FFT_LENGTHS is deprecated and ignored in CP2K 2026.", &
+                          removed=.FALSE.)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
       CALL keyword_create(keyword, __LOCATION__, name="FFTW_PLAN_TYPE", &
                           description="FFTW can have improved performance if it is allowed to plan with "// &
                           "explicit measurements which strategy is best for a given FFT. "// &
@@ -784,11 +793,8 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
-#if defined(__COSMA)
-      default_matmul = do_cosma
-#else
+      ! Default to SCALAPACK to avoid COSMA segfaults on V100/Zen3 multi-rank runs
       default_matmul = do_scalapack
-#endif
 
       CALL keyword_create(keyword, __LOCATION__, name="TYPE_OF_MATRIX_MULTIPLICATION", &
                           description="Allows to switch between scalapack pxgemm and COSMA pxgemm. "// &

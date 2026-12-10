@@ -334,7 +334,7 @@ CONTAINS
                                        "keyword can be used to read a restart file generated here for "// &
                                        "MO information. See also RESTART_HISTORY.", &
                                        print_level=low_print_level, common_iter_levels=3, &
-                                       each_iter_names=s2a("QS_SCF"), each_iter_values=[20], &
+                                       each_iter_names=s2a("QS_SCF"), each_iter_values=[0], &
                                        add_last=add_last_numeric, filename="RESTART", do_backup=.TRUE.)
       CALL section_add_subsection(subsection, print_key)
       CALL section_release(print_key)
