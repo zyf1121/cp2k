@@ -31,7 +31,7 @@ MODULE offload_api
    PUBLIC :: offload_buffer_type, offload_create_buffer, offload_free_buffer, &
              offload_buffer_h2d, offload_buffer_d2h, &
              offload_get_buffer_device_pointer, offload_device_synchronize
-   PUBLIC :: offload_malloc_pinned_mem, offload_free_pinned_mem
+   PUBLIC :: offload_malloc_pinned_mem, offload_free_pinned_mem, offload_free_pinned_if_host
    PUBLIC :: offload_mempool_stats_print
    PUBLIC :: offload_get_buffer_host_pointer
 
@@ -86,6 +86,22 @@ CONTAINS
 
       res = offload_free_pinned_mem_c(buffer)
    END FUNCTION offload_free_pinned_mem
+
+   FUNCTION offload_free_pinned_if_host(buffer) RESULT(res)
+      TYPE(C_PTR), VALUE                                 :: buffer
+      INTEGER                                            :: res
+
+      INTERFACE
+         FUNCTION offload_free_pinned_if_host_c(buffer) &
+            BIND(C, name="offload_host_free_if_pinned")
+            IMPORT C_PTR, C_INT
+            TYPE(C_PTR), VALUE :: buffer
+            INTEGER(KIND=C_INT) :: offload_free_pinned_if_host_c
+         END FUNCTION offload_free_pinned_if_host_c
+      END INTERFACE
+
+      res = offload_free_pinned_if_host_c(buffer)
+   END FUNCTION offload_free_pinned_if_host
 
 ! **************************************************************************************************
 !> \brief Initialize runtime.

@@ -204,6 +204,26 @@ int offload_host_free(void *ptr__) {
 #endif
 }
 
+int offload_host_free_if_pinned(void *ptr__) {
+#if defined(__OFFLOAD_CUDA)
+  if (ptr__ == NULL) return 0;
+  struct cudaPointerAttributes attr;
+  cudaError_t err = cudaPointerGetAttributes(&attr, ptr__);
+  if (err != cudaSuccess) {
+    cudaGetLastError();
+    return 0;
+  }
+  if (attr.type == cudaMemoryTypeHost) {
+    offloadFreeHost(ptr__);
+    return 1;
+  }
+  return 0;
+#else
+  (void)ptr__;
+  return 0;
+#endif
+}
+
 /*******************************************************************************
  * \brief Blocks until all outstanding device work has completed.
  * \author Samal Bibek

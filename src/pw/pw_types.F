@@ -23,8 +23,17 @@
 ! **************************************************************************************************
 MODULE pw_types
 
+   USE ISO_C_BINDING,                   ONLY: C_ASSOCIATED,&
+                                              C_F_POINTER,&
+                                              C_LOC,&
+                                              C_NULL_PTR,&
+                                              C_PTR,&
+                                              C_SIZE_T
    USE cp_log_handling,                 ONLY: cp_to_string
    USE kinds,                           ONLY: dp
+   USE offload_api,                     ONLY: offload_free_pinned_if_host,&
+                                              offload_get_chosen_device,&
+                                              offload_malloc_pinned_mem
    USE pw_grid_types,                   ONLY: pw_grid_type
    USE pw_grids,                        ONLY: pw_grid_release,&
                                               pw_grid_retain
@@ -77,7 +86,17 @@ CONTAINS
          SUBROUTINE pw_release_${kind}$_${space}$ (pw)
             CLASS(pw_${kind}$_${space}$_type), INTENT(INOUT)   :: pw
 
-            IF (ASSOCIATED(pw%array)) DEALLOCATE (pw%array)
+            IF (ASSOCIATED(pw%array)) THEN
+               IF (SIZE(pw%array) > 0) THEN
+                  IF (offload_free_pinned_if_host(C_LOC(pw%array)) /= 0) THEN
+                     NULLIFY (pw%array)
+                  ELSE
+                     DEALLOCATE (pw%array)
+                  END IF
+               ELSE
+                  DEALLOCATE (pw%array)
+               END IF
+            END IF
             CALL pw_grid_release(pw%pw_grid)
          END SUBROUTINE pw_release_${kind}$_${space}$
 
@@ -97,7 +116,13 @@ CONTAINS
 
             CHARACTER(LEN=*), PARAMETER :: routineN = 'pw_create_${kind}$'
 
-            INTEGER                                            :: handle
+            INTEGER                                            :: handle, ierr
+            INTEGER(KIND=C_SIZE_T)                             :: nbytes
+            TYPE(C_PTR)                                        :: cptr
+            #:if kind[1]=="3"
+            ${type}$, CONTIGUOUS, POINTER                      :: tmp_ptr
+            INTEGER                                            :: n1, n2, n3
+            #:endif
 
             CALL timeset(routineN, handle)
 
@@ -114,7 +139,21 @@ CONTAINS
                pw%array(1:pw%pw_grid%ngpts_cut_local) => array_ptr
             END IF
             END IF
-            IF (.NOT. ASSOCIATED(pw%array)) ALLOCATE (pw%array(pw%pw_grid%ngpts_cut_local))
+            IF (.NOT. ASSOCIATED(pw%array)) THEN
+               #:if kind[0]=="r"
+               nbytes = INT(pw%pw_grid%ngpts_cut_local, KIND=C_SIZE_T)*8_C_SIZE_T
+               #:else
+               nbytes = INT(pw%pw_grid%ngpts_cut_local, KIND=C_SIZE_T)*16_C_SIZE_T
+               #:endif
+               IF (nbytes >= 1048576_C_SIZE_T .AND. offload_get_chosen_device() >= 0) THEN
+                  cptr = C_NULL_PTR
+                  ierr = offload_malloc_pinned_mem(cptr, nbytes)
+                  IF (ierr == 0 .AND. C_ASSOCIATED(cptr)) THEN
+                     CALL C_F_POINTER(cptr, pw%array, [pw%pw_grid%ngpts_cut_local])
+                  END IF
+               END IF
+               IF (.NOT. ASSOCIATED(pw%array)) ALLOCATE (pw%array(pw%pw_grid%ngpts_cut_local))
+            END IF
             #:elif kind[1]=="3"
             ASSOCIATE (bounds => pw%pw_grid%bounds_local)
                IF (PRESENT(array_ptr)) THEN
@@ -127,10 +166,30 @@ CONTAINS
                   END IF
                END IF
                IF (.NOT. ASSOCIATED(pw%array)) THEN
-                  ALLOCATE (pw%array( &
-                            bounds(1, 1):bounds(2, 1), &
-                            bounds(1, 2):bounds(2, 2), &
-                            bounds(1, 3):bounds(2, 3)))
+                  n1 = MAX(0, bounds(2, 1) - bounds(1, 1) + 1)
+                  n2 = MAX(0, bounds(2, 2) - bounds(1, 2) + 1)
+                  n3 = MAX(0, bounds(2, 3) - bounds(1, 3) + 1)
+                  #:if kind[0]=="r"
+                  nbytes = INT(n1, KIND=C_SIZE_T)*INT(n2, KIND=C_SIZE_T)*INT(n3, KIND=C_SIZE_T)*8_C_SIZE_T
+                  #:else
+                  nbytes = INT(n1, KIND=C_SIZE_T)*INT(n2, KIND=C_SIZE_T)*INT(n3, KIND=C_SIZE_T)*16_C_SIZE_T
+                  #:endif
+                  IF (nbytes >= 1048576_C_SIZE_T .AND. offload_get_chosen_device() >= 0) THEN
+                     cptr = C_NULL_PTR
+                     ierr = offload_malloc_pinned_mem(cptr, nbytes)
+                     IF (ierr == 0 .AND. C_ASSOCIATED(cptr)) THEN
+                        CALL C_F_POINTER(cptr, tmp_ptr, [n1, n2, n3])
+                        pw%array(bounds(1, 1):bounds(2, 1), &
+                                 bounds(1, 2):bounds(2, 2), &
+                                 bounds(1, 3):bounds(2, 3)) => tmp_ptr
+                     END IF
+                  END IF
+                  IF (.NOT. ASSOCIATED(pw%array)) THEN
+                     ALLOCATE (pw%array( &
+                               bounds(1, 1):bounds(2, 1), &
+                               bounds(1, 2):bounds(2, 2), &
+                               bounds(1, 3):bounds(2, 3)))
+                  END IF
                END IF
             END ASSOCIATE
             #:endif

@@ -30,6 +30,8 @@ MODULE pw_pool_types
                                    cp_sll_${kind[1:]}$_${kind[0]}$_rm_first_el, cp_sll_${kind[1:]}$_${kind[0]}$_type
    #:endfor
    USE kinds, ONLY: dp
+   USE ISO_C_BINDING,                   ONLY: C_LOC
+   USE offload_api,                     ONLY: offload_free_pinned_if_host
    USE pw_grid_types, ONLY: pw_grid_type
    USE pw_grids, ONLY: pw_grid_compare, &
                        pw_grid_release, &
@@ -173,7 +175,15 @@ CONTAINS
          ${kind}$_iterator => pool%${kind}$_array
          DO
             IF (.NOT. cp_sll_${kind[1:]}$_${kind[0]}$_next(${kind}$_iterator, el_att=${kind}$_att)) EXIT
-            DEALLOCATE (${kind}$_att)
+            IF (SIZE(${kind}$_att) > 0) THEN
+               IF (offload_free_pinned_if_host(C_LOC(${kind}$_att)) /= 0) THEN
+                  NULLIFY (${kind}$_att)
+               ELSE
+                  DEALLOCATE (${kind}$_att)
+               END IF
+            ELSE
+               DEALLOCATE (${kind}$_att)
+            END IF
          END DO
          CALL cp_sll_${kind[1:]}$_${kind[0]}$_dealloc(pool%${kind}$_array)
       #:endfor
