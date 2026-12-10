@@ -1,3 +1,4 @@
+#include <stdint.h>
 /*----------------------------------------------------------------------------*/
 /*  CP2K: A general program to perform molecular dynamics simulations         */
 /*  Copyright 2000-2026 CP2K developers group <https://cp2k.org>              */
@@ -1914,10 +1915,34 @@ static void fft_d2h_fast(void *dst_host, const void *src_dev, const size_t bytes
   }
 }
 
-// Persistent GPU cache for ghatmap (avoids 210 MB H2D upload on every FFT call!)
+// Fast 64-bit content fingerprint (safe across CELL_OPT in-place mutation or malloc address reuse)
+static inline uint64_t fft_hash_sample_u64(const void *ptr, const size_t bytes) {
+  uint64_t h = 14695981039346656037ULL ^ (uint64_t)bytes;
+  if (ptr == NULL || bytes == 0) return h;
+  const uint8_t *b = (const uint8_t *)ptr;
+  const size_t n64 = bytes / 8;
+  if (n64 > 0) {
+    const size_t nsamples = (n64 < 64) ? n64 : 64;
+    for (size_t k = 0; k < nsamples; k++) {
+      const size_t idx = (nsamples == 1) ? 0 : (k * (n64 - 1)) / (nsamples - 1);
+      uint64_t v = 0;
+      memcpy(&v, b + idx * 8, 8);
+      h ^= v;
+      h *= 1099511628211ULL;
+    }
+  }
+  for (size_t t = n64 * 8; t < bytes; t++) {
+    h ^= (uint64_t)b[t];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+// Persistent GPU cache for ghatmap (content-fingerprinted for CELL_OPT safety)
 typedef struct {
   const int *host_ptr;
   size_t bytes;
+  uint64_t hash;
   int *dev_ptr;
 } ghatmap_cache_entry;
 
@@ -1927,8 +1952,13 @@ static int ghatmap_cache_count = 0;
 
 static const int *fft_get_cached_ghatmap(const int *host_ptr, const size_t bytes,
                                          offloadStream_t s) {
+  const uint64_t h = fft_hash_sample_u64(host_ptr, bytes);
   for (int i = 0; i < ghatmap_cache_count; i++) {
     if (ghatmap_cache[i].host_ptr == host_ptr && ghatmap_cache[i].bytes == bytes) {
+      if (ghatmap_cache[i].hash != h) {
+        fft_h2d_fast(ghatmap_cache[i].dev_ptr, host_ptr, bytes, s);
+        ghatmap_cache[i].hash = h;
+      }
       return ghatmap_cache[i].dev_ptr;
     }
   }
@@ -1938,6 +1968,7 @@ static const int *fft_get_cached_ghatmap(const int *host_ptr, const size_t bytes
     fft_h2d_fast(dptr, host_ptr, bytes, s);
     ghatmap_cache[ghatmap_cache_count].host_ptr = host_ptr;
     ghatmap_cache[ghatmap_cache_count].bytes = bytes;
+    ghatmap_cache[ghatmap_cache_count].hash = h;
     ghatmap_cache[ghatmap_cache_count].dev_ptr = dptr;
     ghatmap_cache_count++;
     return dptr;
@@ -1962,6 +1993,7 @@ typedef struct {
   const int *host_nray;
   size_t yzp_ints;
   int np;
+  uint64_t hash;
   int *dev_ptr;
 } yzp_cache_entry_t;
 
@@ -1972,9 +2004,16 @@ static int yzp_cache_count = 0;
 static const int *fft_get_cached_yzp(const int *yzp, const int *nray,
                                      const size_t yzp_ints, const int np,
                                      offloadStream_t s) {
+  const uint64_t h = fft_hash_sample_u64(yzp, sizeof(int) * yzp_ints) ^
+                     (fft_hash_sample_u64(nray, sizeof(int) * (size_t)np) * 1099511628211ULL);
   for (int i = 0; i < yzp_cache_count; i++) {
     if (yzp_cache[i].host_yzp == yzp && yzp_cache[i].host_nray == nray &&
         yzp_cache[i].yzp_ints == yzp_ints && yzp_cache[i].np == np) {
+      if (yzp_cache[i].hash != h) {
+        offloadMemcpyAsyncHtoD(yzp_cache[i].dev_ptr, yzp, sizeof(int) * yzp_ints, s);
+        offloadMemcpyAsyncHtoD(yzp_cache[i].dev_ptr + yzp_ints, nray, sizeof(int) * (size_t)np, s);
+        yzp_cache[i].hash = h;
+      }
       return yzp_cache[i].dev_ptr;
     }
   }
@@ -1988,6 +2027,7 @@ static const int *fft_get_cached_yzp(const int *yzp, const int *nray,
     yzp_cache[yzp_cache_count].host_nray = nray;
     yzp_cache[yzp_cache_count].yzp_ints = yzp_ints;
     yzp_cache[yzp_cache_count].np = np;
+    yzp_cache[yzp_cache_count].hash = h;
     yzp_cache[yzp_cache_count].dev_ptr = dptr;
     yzp_cache_count++;
     return dptr;
@@ -2001,6 +2041,7 @@ static const int *fft_get_cached_yzp(const int *yzp, const int *nray,
 typedef struct {
   const int *host_ptr;
   size_t bytes;
+  uint64_t hash;
   int *dev_ptr;
 } gidx_cache_entry_t;
 
@@ -2010,8 +2051,13 @@ static int gidx_cache_count = 0;
 
 static const int *fft_get_cached_gidx(const int *host_ptr, const size_t bytes,
                                       offloadStream_t s) {
+  const uint64_t h = fft_hash_sample_u64(host_ptr, bytes);
   for (int i = 0; i < gidx_cache_count; i++) {
     if (gidx_cache[i].host_ptr == host_ptr && gidx_cache[i].bytes == bytes) {
+      if (gidx_cache[i].hash != h) {
+        fft_h2d_fast(gidx_cache[i].dev_ptr, host_ptr, bytes, s);
+        gidx_cache[i].hash = h;
+      }
       return gidx_cache[i].dev_ptr;
     }
   }
@@ -2021,6 +2067,7 @@ static const int *fft_get_cached_gidx(const int *host_ptr, const size_t bytes,
     fft_h2d_fast(dptr, host_ptr, bytes, s);
     gidx_cache[gidx_cache_count].host_ptr = host_ptr;
     gidx_cache[gidx_cache_count].bytes = bytes;
+    gidx_cache[gidx_cache_count].hash = h;
     gidx_cache[gidx_cache_count].dev_ptr = dptr;
     gidx_cache_count++;
     return dptr;
@@ -2034,6 +2081,7 @@ static const int *fft_get_cached_gidx(const int *host_ptr, const size_t bytes,
   fft_h2d_fast(dptr, host_ptr, bytes, s);
   gidx_cache[0].host_ptr = host_ptr;
   gidx_cache[0].bytes = bytes;
+  gidx_cache[0].hash = h;
   return dptr;
 }
 #endif
@@ -2196,15 +2244,18 @@ void fft_gpu_c1dr3d_200_c(const double *zin, double *dout, const int *ghatmap,
 
 
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT) && defined(__parallel)
-// Persistent GPU cache for pw_grid%g (3 * ngpts doubles) and dev_accum_g
+// Persistent GPU cache for pw_grid%g (content-fingerprinted for CELL_OPT safety)
 static const double *cached_gvec_host = NULL;
 static size_t cached_gvec_bytes = 0;
+static uint64_t cached_gvec_hash = 0;
 static double *cached_gvec_dev = NULL;
 
 static const double *fft_get_cached_gvec(const double *host_gvec,
                                          const size_t bytes,
                                          offloadStream_t s) {
-  if (cached_gvec_host == host_gvec && cached_gvec_bytes == bytes && cached_gvec_dev != NULL) {
+  const uint64_t h = fft_hash_sample_u64(host_gvec, bytes);
+  if (cached_gvec_host == host_gvec && cached_gvec_bytes == bytes &&
+      cached_gvec_hash == h && cached_gvec_dev != NULL) {
     return cached_gvec_dev;
   }
   if (bytes > cached_gvec_bytes || cached_gvec_dev == NULL) {
@@ -2214,6 +2265,7 @@ static const double *fft_get_cached_gvec(const double *host_gvec,
   }
   fft_h2d_fast(cached_gvec_dev, host_gvec, bytes, s);
   cached_gvec_host = host_gvec;
+  cached_gvec_hash = h;
   return cached_gvec_dev;
 }
 
