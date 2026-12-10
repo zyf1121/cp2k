@@ -130,6 +130,10 @@ void fft_gpu_init(void) {
  * \brief Releases resources held by the fft_gpu library.
  * \author Ole Schuett
  ******************************************************************************/
+#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT) && defined(__parallel)
+static void fft_gpu_release_all_caches(void);
+#endif
+
 void fft_gpu_finalize(void) {
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
   if (!is_initialized) {
@@ -154,6 +158,9 @@ void fft_gpu_finalize(void) {
       offloadStreamDestroy(data->dev_stream);
     }
   }
+#if defined(__parallel)
+  fft_gpu_release_all_caches();
+#endif
   free(gpu_data);
   gpu_data = NULL;
   omp_destroy_lock(&cache_lock);
@@ -1946,9 +1953,10 @@ typedef struct {
   int *dev_ptr;
 } ghatmap_cache_entry;
 
-#define GHATMAP_CACHE_MAX 16
+#define GHATMAP_CACHE_MAX 24
 static ghatmap_cache_entry ghatmap_cache[GHATMAP_CACHE_MAX];
 static int ghatmap_cache_count = 0;
+static int ghatmap_cache_next = 0;
 
 static const int *fft_get_cached_ghatmap(const int *host_ptr, const size_t bytes,
                                          offloadStream_t s) {
@@ -1962,19 +1970,26 @@ static const int *fft_get_cached_ghatmap(const int *host_ptr, const size_t bytes
       return ghatmap_cache[i].dev_ptr;
     }
   }
+  int slot;
   if (ghatmap_cache_count < GHATMAP_CACHE_MAX) {
-    int *dptr = NULL;
-    offloadMalloc((void **)&dptr, bytes);
-    fft_h2d_fast(dptr, host_ptr, bytes, s);
-    ghatmap_cache[ghatmap_cache_count].host_ptr = host_ptr;
-    ghatmap_cache[ghatmap_cache_count].bytes = bytes;
-    ghatmap_cache[ghatmap_cache_count].hash = h;
-    ghatmap_cache[ghatmap_cache_count].dev_ptr = dptr;
-    ghatmap_cache_count++;
-    return dptr;
+    slot = ghatmap_cache_count++;
+  } else {
+    slot = ghatmap_cache_next;
+    ghatmap_cache_next = (ghatmap_cache_next + 1) % GHATMAP_CACHE_MAX;
+    if (ghatmap_cache[slot].dev_ptr != NULL) {
+      offloadStreamSynchronize(s);
+      offloadFree(ghatmap_cache[slot].dev_ptr);
+      ghatmap_cache[slot].dev_ptr = NULL;
+    }
   }
-  fft_h2d_fast(ghatmap_dev, host_ptr, bytes, s);
-  return ghatmap_dev;
+  int *dptr = NULL;
+  offloadMalloc((void **)&dptr, bytes);
+  fft_h2d_fast(dptr, host_ptr, bytes, s);
+  ghatmap_cache[slot].host_ptr = host_ptr;
+  ghatmap_cache[slot].bytes = bytes;
+  ghatmap_cache[slot].hash = h;
+  ghatmap_cache[slot].dev_ptr = dptr;
+  return dptr;
 }
 #endif
 
@@ -2000,6 +2015,7 @@ typedef struct {
 #define YZP_CACHE_MAX 16
 static yzp_cache_entry_t yzp_cache[YZP_CACHE_MAX];
 static int yzp_cache_count = 0;
+static int yzp_cache_next = 0;
 
 static const int *fft_get_cached_yzp(const int *yzp, const int *nray,
                                      const size_t yzp_ints, const int np,
@@ -2018,24 +2034,29 @@ static const int *fft_get_cached_yzp(const int *yzp, const int *nray,
     }
   }
   const size_t total_bytes = sizeof(int) * (yzp_ints + (size_t)np);
+  int slot;
   if (yzp_cache_count < YZP_CACHE_MAX) {
-    int *dptr = NULL;
-    offloadMalloc((void **)&dptr, total_bytes);
-    offloadMemcpyAsyncHtoD(dptr, yzp, sizeof(int) * yzp_ints, s);
-    offloadMemcpyAsyncHtoD(dptr + yzp_ints, nray, sizeof(int) * (size_t)np, s);
-    yzp_cache[yzp_cache_count].host_yzp = yzp;
-    yzp_cache[yzp_cache_count].host_nray = nray;
-    yzp_cache[yzp_cache_count].yzp_ints = yzp_ints;
-    yzp_cache[yzp_cache_count].np = np;
-    yzp_cache[yzp_cache_count].hash = h;
-    yzp_cache[yzp_cache_count].dev_ptr = dptr;
-    yzp_cache_count++;
-    return dptr;
+    slot = yzp_cache_count++;
+  } else {
+    slot = yzp_cache_next;
+    yzp_cache_next = (yzp_cache_next + 1) % YZP_CACHE_MAX;
+    if (yzp_cache[slot].dev_ptr != NULL) {
+      offloadStreamSynchronize(s);
+      offloadFree(yzp_cache[slot].dev_ptr);
+      yzp_cache[slot].dev_ptr = NULL;
+    }
   }
-  ensure_yzp_size(total_bytes);
-  offloadMemcpyAsyncHtoD(yzp_dev, yzp, sizeof(int) * yzp_ints, s);
-  offloadMemcpyAsyncHtoD(yzp_dev + yzp_ints, nray, sizeof(int) * (size_t)np, s);
-  return yzp_dev;
+  int *dptr = NULL;
+  offloadMalloc((void **)&dptr, total_bytes);
+  offloadMemcpyAsyncHtoD(dptr, yzp, sizeof(int) * yzp_ints, s);
+  offloadMemcpyAsyncHtoD(dptr + yzp_ints, nray, sizeof(int) * (size_t)np, s);
+  yzp_cache[slot].host_yzp = yzp;
+  yzp_cache[slot].host_nray = nray;
+  yzp_cache[slot].yzp_ints = yzp_ints;
+  yzp_cache[slot].np = np;
+  yzp_cache[slot].hash = h;
+  yzp_cache[slot].dev_ptr = dptr;
+  return dptr;
 }
 
 typedef struct {
@@ -2045,9 +2066,10 @@ typedef struct {
   int *dev_ptr;
 } gidx_cache_entry_t;
 
-#define GIDX_CACHE_MAX 16
+#define GIDX_CACHE_MAX 8
 static gidx_cache_entry_t gidx_cache[GIDX_CACHE_MAX];
 static int gidx_cache_count = 0;
+static int gidx_cache_next = 0;
 
 static const int *fft_get_cached_gidx(const int *host_ptr, const size_t bytes,
                                       offloadStream_t s) {
@@ -2061,27 +2083,25 @@ static const int *fft_get_cached_gidx(const int *host_ptr, const size_t bytes,
       return gidx_cache[i].dev_ptr;
     }
   }
+  int slot;
   if (gidx_cache_count < GIDX_CACHE_MAX) {
-    int *dptr = NULL;
-    offloadMalloc((void **)&dptr, bytes);
-    fft_h2d_fast(dptr, host_ptr, bytes, s);
-    gidx_cache[gidx_cache_count].host_ptr = host_ptr;
-    gidx_cache[gidx_cache_count].bytes = bytes;
-    gidx_cache[gidx_cache_count].hash = h;
-    gidx_cache[gidx_cache_count].dev_ptr = dptr;
-    gidx_cache_count++;
-    return dptr;
+    slot = gidx_cache_count++;
+  } else {
+    slot = gidx_cache_next;
+    gidx_cache_next = (gidx_cache_next + 1) % GIDX_CACHE_MAX;
+    if (gidx_cache[slot].dev_ptr != NULL) {
+      offloadStreamSynchronize(s);
+      offloadFree(gidx_cache[slot].dev_ptr);
+      gidx_cache[slot].dev_ptr = NULL;
+    }
   }
-  int *dptr = gidx_cache[0].dev_ptr;
-  if (bytes > gidx_cache[0].bytes) {
-    offloadFree(dptr);
-    offloadMalloc((void **)&dptr, bytes);
-    gidx_cache[0].dev_ptr = dptr;
-  }
+  int *dptr = NULL;
+  offloadMalloc((void **)&dptr, bytes);
   fft_h2d_fast(dptr, host_ptr, bytes, s);
-  gidx_cache[0].host_ptr = host_ptr;
-  gidx_cache[0].bytes = bytes;
-  gidx_cache[0].hash = h;
+  gidx_cache[slot].host_ptr = host_ptr;
+  gidx_cache[slot].bytes = bytes;
+  gidx_cache[slot].hash = h;
+  gidx_cache[slot].dev_ptr = dptr;
   return dptr;
 }
 #endif
@@ -2115,7 +2135,7 @@ void fft_gpu_r3dc1d_200_c(const double *din, double *zout, const int *ghatmap,
   const size_t map_bytes = (ngpts > 0) ? (sizeof(int) * (size_t)ngpts) : sizeof(int);
   const size_t yzp_ints = 2 * (size_t)nm * (size_t)np;
   const size_t yzp_bytes = sizeof(int) * (yzp_ints + (size_t)np);
-  ensure_memory_sizes(buf_bytes, map_bytes);
+  (void)map_bytes; ensure_memory_sizes(buf_bytes, sizeof(int));
   ensure_yzp_size(yzp_bytes);
 
   static int prof_cnt = 0;
@@ -2202,7 +2222,7 @@ void fft_gpu_c1dr3d_200_c(const double *zin, double *dout, const int *ghatmap,
   const size_t map_bytes = (ngpts > 0) ? (sizeof(int) * (size_t)nmaps * (size_t)ngpts) : sizeof(int);
   const size_t yzp_ints = 2 * (size_t)nm * (size_t)np;
   const size_t yzp_bytes = sizeof(int) * (yzp_ints + (size_t)np);
-  ensure_memory_sizes(buf_bytes, map_bytes);
+  (void)map_bytes; ensure_memory_sizes(buf_bytes, sizeof(int));
   ensure_yzp_size(yzp_bytes);
 
   // 1. H2D active G-vectors + scatter + 1D FFT along x (result in buffer_dev_1: (mmax, nx_glob))
@@ -2309,7 +2329,7 @@ void fft_gpu_xc_pw_divergence_200_c(
   const size_t buf_bytes = 2 * sizeof(double) * max_elems;
   const size_t map_bytes = (ngpts > 0) ? (sizeof(int) * (size_t)nmaps * (size_t)ngpts) : sizeof(int);
   const size_t yzp_ints = 2 * (size_t)nm * (size_t)np;
-  ensure_memory_sizes(buf_bytes, map_bytes);
+  (void)map_bytes; ensure_memory_sizes(buf_bytes, sizeof(int));
   const int *d_yzp_c = fft_get_cached_yzp(yzp, nray, yzp_ints, np, stream);
 
   const int *d_gmap_fwd = (ngpts > 0) ? fft_get_cached_ghatmap(ghatmap, sizeof(int) * (size_t)ngpts, stream) : ghatmap_dev;
@@ -2396,7 +2416,7 @@ void fft_gpu_xc_pw_gradient_200_c(
   const size_t buf_bytes = 2 * sizeof(double) * max_elems;
   const size_t map_bytes = (ngpts > 0) ? (sizeof(int) * (size_t)nmaps * (size_t)ngpts) : sizeof(int);
   const size_t yzp_ints = 2 * (size_t)nm * (size_t)np;
-  ensure_memory_sizes(buf_bytes, map_bytes);
+  (void)map_bytes; ensure_memory_sizes(buf_bytes, sizeof(int));
   const int *d_yzp_c = fft_get_cached_yzp(yzp, nray, yzp_ints, np, stream);
 
   const int *d_gmap_bwd = (ngpts > 0) ? fft_get_cached_ghatmap(ghatmap, sizeof(int) * (size_t)nmaps * (size_t)ngpts, stream) : ghatmap_dev;
@@ -2485,15 +2505,40 @@ static double *xc_gpu_chunk_dev = NULL;
 static size_t xc_gpu_chunk_bytes = 0;
 
 static void xc_gpu_ensure_pools(const size_t main_bytes, const size_t chunk_bytes) {
-  if (main_bytes > xc_gpu_pool_bytes) {
+  if (main_bytes > xc_gpu_pool_bytes || xc_gpu_pool_dev == NULL) {
     if (xc_gpu_pool_dev != NULL) offloadFree(xc_gpu_pool_dev);
     offloadMalloc((void **)&xc_gpu_pool_dev, main_bytes);
     xc_gpu_pool_bytes = main_bytes;
   }
-  if (chunk_bytes > xc_gpu_chunk_bytes) {
+  if (chunk_bytes > xc_gpu_chunk_bytes || xc_gpu_chunk_dev == NULL) {
     if (xc_gpu_chunk_dev != NULL) offloadFree(xc_gpu_chunk_dev);
     offloadMalloc((void **)&xc_gpu_chunk_dev, chunk_bytes);
     xc_gpu_chunk_bytes = chunk_bytes;
+  }
+}
+
+// Release large (>512 MB) XC VRAM pools right after XC completes so CUSOLVER/DBCSR/grid/libGint
+// have full 16 GB V100 headroom during diagonalization and matrix multiplications.
+static void xc_gpu_release_large_pools(void) {
+  static int init = 0;
+  static size_t keep_limit_bytes = (4096ULL << 20);
+  if (!init) {
+    const char *env = getenv("CP2K_GPU_XC_KEEP_POOL_MB");
+    if (env != NULL && env[0] != 0) {
+      long mb = atol(env);
+      if (mb >= 0) keep_limit_bytes = (size_t)mb << 20;
+    }
+    init = 1;
+  }
+  if (xc_gpu_pool_bytes > keep_limit_bytes && xc_gpu_pool_dev != NULL) {
+    offloadFree(xc_gpu_pool_dev);
+    xc_gpu_pool_dev = NULL;
+    xc_gpu_pool_bytes = 0;
+  }
+  if (xc_gpu_chunk_bytes > (128ULL << 20) && xc_gpu_chunk_dev != NULL) {
+    offloadFree(xc_gpu_chunk_dev);
+    xc_gpu_chunk_dev = NULL;
+    xc_gpu_chunk_bytes = 0;
   }
 }
 
@@ -2533,7 +2578,7 @@ void fft_gpu_xc_mgga_fused_200_c(
   const size_t map_bytes = (ngpts > 0) ? (sizeof(int) * (size_t)nmaps * (size_t)ngpts) : sizeof(int);
   const size_t yzp_ints = 2 * (size_t)nm * (size_t)np;
   const size_t yzp_bytes = sizeof(int) * (yzp_ints + (size_t)np);
-  ensure_memory_sizes(buf_bytes, map_bytes);
+  (void)map_bytes; ensure_memory_sizes(buf_bytes, sizeof(int));
   ensure_yzp_size(yzp_bytes);
 
   const int n_arrays = 2 + (has_grad ? 4 : 0) + (has_tau ? 2 : 0);
@@ -2785,7 +2830,7 @@ void fft_gpu_xc_mgga_fused_gspace_200_c(
   const size_t buf_bytes = 2 * sizeof(double) * max_elems;
   const size_t map_bytes = (ngpts > 0) ? (sizeof(int) * (size_t)nmaps * (size_t)ngpts) : sizeof(int);
   const size_t yzp_ints = 2 * (size_t)nm * (size_t)np;
-  ensure_memory_sizes(buf_bytes, map_bytes);
+  (void)map_bytes; ensure_memory_sizes(buf_bytes, sizeof(int));
 
   const int n_arrays = 2 + (has_grad ? 4 : 0) + (has_tau ? 2 : 0);
   const size_t main_bytes = (nrpts_loc > 0) ? ((size_t)n_arrays * sizeof(double) * nrpts_loc) : sizeof(double);
@@ -3075,6 +3120,7 @@ void fft_gpu_xc_mgga_fused_gspace_200_c(
     }
   }
   offloadStreamSynchronize(stream);
+  xc_gpu_release_large_pools();
   if (do_prof) {
     t6 = omp_get_wtime();
     int rank = 0;
@@ -3170,7 +3216,7 @@ void fft_gpu_xc_mgga_fused_uks_gspace_200_c(
   const size_t buf_bytes = 2 * sizeof(double) * max_elems;
   const size_t map_bytes = (ngpts > 0) ? (sizeof(int) * (size_t)nmaps * (size_t)ngpts) : sizeof(int);
   const size_t yzp_ints = 2 * (size_t)nm * (size_t)np;
-  ensure_memory_sizes(buf_bytes, map_bytes);
+  (void)map_bytes; ensure_memory_sizes(buf_bytes, sizeof(int));
 
   // Main pool: IN-PLACE! rho/vrho(2) + drho/F(6) + tau/vtau(2) = ONLY 10 arrays (4.2 GB at 52.5M pts!)
   const int n_arrays = 2 + (has_grad ? 6 : 0) + (has_tau ? 2 : 0);
@@ -3484,9 +3530,72 @@ void fft_gpu_xc_mgga_fused_uks_gspace_200_c(
     }
   }
   offloadStreamSynchronize(stream);
+  xc_gpu_release_large_pools();
 }
 
 #endif // __LIBXC
+
+#if defined(__parallel)
+static void fft_gpu_release_all_caches(void) {
+  offload_activate_chosen_device();
+  for (int i = 0; i < ghatmap_cache_count; i++) {
+    if (ghatmap_cache[i].dev_ptr != NULL) {
+      offloadFree(ghatmap_cache[i].dev_ptr);
+      ghatmap_cache[i].dev_ptr = NULL;
+    }
+  }
+  ghatmap_cache_count = 0;
+  ghatmap_cache_next = 0;
+  for (int i = 0; i < yzp_cache_count; i++) {
+    if (yzp_cache[i].dev_ptr != NULL) {
+      offloadFree(yzp_cache[i].dev_ptr);
+      yzp_cache[i].dev_ptr = NULL;
+    }
+  }
+  yzp_cache_count = 0;
+  yzp_cache_next = 0;
+  for (int i = 0; i < gidx_cache_count; i++) {
+    if (gidx_cache[i].dev_ptr != NULL) {
+      offloadFree(gidx_cache[i].dev_ptr);
+      gidx_cache[i].dev_ptr = NULL;
+    }
+  }
+  gidx_cache_count = 0;
+  gidx_cache_next = 0;
+  if (cached_gvec_dev != NULL) {
+    offloadFree(cached_gvec_dev);
+    cached_gvec_dev = NULL;
+    cached_gvec_bytes = 0;
+    cached_gvec_host = NULL;
+    cached_gvec_hash = 0;
+  }
+  if (dev_accum_g != NULL) {
+    offloadFree(dev_accum_g);
+    dev_accum_g = NULL;
+    dev_accum_g_bytes = 0;
+  }
+#ifdef __LIBXC
+  if (xc_gpu_pool_dev != NULL) {
+    offloadFree(xc_gpu_pool_dev);
+    xc_gpu_pool_dev = NULL;
+    xc_gpu_pool_bytes = 0;
+  }
+  if (xc_gpu_chunk_dev != NULL) {
+    offloadFree(xc_gpu_chunk_dev);
+    xc_gpu_chunk_dev = NULL;
+    xc_gpu_chunk_bytes = 0;
+  }
+  for (int i = 0; i < xc_gpu_func_cache_n; i++) {
+    xc_func_end(&xc_gpu_func_cache[i].func);
+  }
+  xc_gpu_func_cache_n = 0;
+  for (int i = 0; i < xc_gpu_uks_func_cache_n; i++) {
+    xc_func_end(&xc_gpu_uks_func_cache[i].func);
+  }
+  xc_gpu_uks_func_cache_n = 0;
+#endif
+}
+#endif // __parallel
 #endif
 
 // EOF
