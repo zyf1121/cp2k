@@ -50,8 +50,12 @@ static omp_lock_t cache_lock;
 
 typedef struct {
   double *dev_buffer_1, *dev_buffer_2;
-  char *host_pinned_buf;
+  char *host_pinned_buf[2];
   size_t host_pinned_size;
+  offloadEvent_t dma_ev[2];
+  int dma_in_flight[2];
+  int dma_next_buf;
+  bool dma_ev_init;
   void *cufft_work_dev;
   size_t cufft_work_size;
   uint64_t cufft_work_gen;
@@ -84,9 +88,14 @@ static void init_thread_data(gpu_thread_data *data) {
   data->buffer_size = 1;
   data->map_size = 1;
   data->yzp_size = 1;
-  // Lazy-allocate staging pinned buffer only when truly pageable H2D/D2H occurs
-  data->host_pinned_buf = NULL;
+  // Lazy-allocate double-buffered ping-pong staging buffers (2x16 MB) on first pageable transfer
+  data->host_pinned_buf[0] = NULL;
+  data->host_pinned_buf[1] = NULL;
   data->host_pinned_size = 0;
+  data->dma_in_flight[0] = 0;
+  data->dma_in_flight[1] = 0;
+  data->dma_next_buf = 0;
+  data->dma_ev_init = false;
   // Single shared cuFFT workspace across ALL cached plans on this thread
   data->cufft_work_dev = NULL;
   data->cufft_work_size = 0;
@@ -165,7 +174,14 @@ void fft_gpu_finalize(void) {
       if (data->dev_map) offloadFree(data->dev_map);
       if (data->dev_yzp) offloadFree(data->dev_yzp);
       if (data->cufft_work_dev) offloadFree(data->cufft_work_dev);
-      if (data->host_pinned_buf) offloadFreeHost(data->host_pinned_buf);
+      if (data->dma_ev_init) {
+        if (data->dma_in_flight[0]) offloadEventSynchronize(data->dma_ev[0]);
+        if (data->dma_in_flight[1]) offloadEventSynchronize(data->dma_ev[1]);
+        offloadEventDestroy(data->dma_ev[0]);
+        offloadEventDestroy(data->dma_ev[1]);
+      }
+      if (data->host_pinned_buf[0]) offloadFreeHost(data->host_pinned_buf[0]);
+      if (data->host_pinned_buf[1]) offloadFreeHost(data->host_pinned_buf[1]);
       offloadStreamDestroy(data->dev_stream);
     }
   }
@@ -1969,16 +1985,22 @@ static inline int fft_is_host_pinned(const void *ptr) {
 }
 
 static void fft_ensure_staging_pinned(gpu_thread_data *td) {
-  if (td->host_pinned_buf == NULL) {
+  if (td->host_pinned_buf[0] == NULL) {
     td->host_pinned_size = 16 * 1024 * 1024;
-    offloadMallocHost((void **)&td->host_pinned_buf, td->host_pinned_size);
+    offloadMallocHost((void **)&td->host_pinned_buf[0], td->host_pinned_size);
+    offloadMallocHost((void **)&td->host_pinned_buf[1], td->host_pinned_size);
+    offloadEventCreate(&td->dma_ev[0]);
+    offloadEventCreate(&td->dma_ev[1]);
+    td->dma_in_flight[0] = 0;
+    td->dma_in_flight[1] = 0;
+    td->dma_next_buf = 0;
+    td->dma_ev_init = true;
   }
 }
 
 static void fft_h2d_fast(void *dst_dev, const void *src_host, const size_t bytes,
                          offloadStream_t s) {
   if (bytes == 0) return;
-  // Zero-copy async DMA when CP2K pw_r/pw_g is already pinned (eliminates double copy & sync stalls!)
   if (bytes < 1024 * 1024 || fft_is_host_pinned(src_host)) {
     offloadMemcpyAsyncHtoD(dst_dev, src_host, bytes, s);
     return;
@@ -1986,12 +2008,20 @@ static void fft_h2d_fast(void *dst_dev, const void *src_host, const size_t bytes
   gpu_thread_data *td = &gpu_data[GPU_THREAD_ID];
   fft_ensure_staging_pinned(td);
   const size_t chunk_max = td->host_pinned_size;
+  int buf_idx = td->dma_next_buf;
   for (size_t off = 0; off < bytes; off += chunk_max) {
+    if (td->dma_in_flight[buf_idx]) {
+      offloadEventSynchronize(td->dma_ev[buf_idx]);
+      td->dma_in_flight[buf_idx] = 0;
+    }
     const size_t len = (off + chunk_max <= bytes) ? chunk_max : (bytes - off);
-    fft_omp_memcpy(td->host_pinned_buf, (const char *)src_host + off, len);
-    offloadMemcpyAsyncHtoD((char *)dst_dev + off, td->host_pinned_buf, len, s);
-    offloadStreamSynchronize(s);
+    fft_omp_memcpy(td->host_pinned_buf[buf_idx], (const char *)src_host + off, len);
+    offloadMemcpyAsyncHtoD((char *)dst_dev + off, td->host_pinned_buf[buf_idx], len, s);
+    offloadEventRecord(td->dma_ev[buf_idx], s);
+    td->dma_in_flight[buf_idx] = 1;
+    buf_idx ^= 1;
   }
+  td->dma_next_buf = buf_idx;
 }
 
 static void fft_d2h_fast(void *dst_host, const void *src_dev, const size_t bytes,
@@ -2005,12 +2035,36 @@ static void fft_d2h_fast(void *dst_host, const void *src_dev, const size_t bytes
   gpu_thread_data *td = &gpu_data[GPU_THREAD_ID];
   fft_ensure_staging_pinned(td);
   const size_t chunk_max = td->host_pinned_size;
-  for (size_t off = 0; off < bytes; off += chunk_max) {
-    const size_t len = (off + chunk_max <= bytes) ? chunk_max : (bytes - off);
-    offloadMemcpyAsyncDtoH(td->host_pinned_buf, (const char *)src_dev + off, len, s);
-    offloadStreamSynchronize(s);
-    fft_omp_memcpy((char *)dst_host + off, td->host_pinned_buf, len);
+  const size_t nchunks = (bytes + chunk_max - 1) / chunk_max;
+  // Wait for any prior async H2D using the staging slots before reusing them for D2H
+  if (td->dma_in_flight[0]) {
+    offloadEventSynchronize(td->dma_ev[0]);
+    td->dma_in_flight[0] = 0;
   }
+  if (nchunks > 1 && td->dma_in_flight[1]) {
+    offloadEventSynchronize(td->dma_ev[1]);
+    td->dma_in_flight[1] = 0;
+  }
+  // Prime first chunk DMA
+  size_t len0 = (chunk_max < bytes) ? chunk_max : bytes;
+  offloadMemcpyAsyncDtoH(td->host_pinned_buf[0], (const char *)src_dev, len0, s);
+  offloadEventRecord(td->dma_ev[0], s);
+  for (size_t c = 0; c < nchunks; c++) {
+    const int cur = (int)(c & 1);
+    const int nxt = cur ^ 1;
+    // Launch next chunk DMA before waiting/copying current chunk (full overlap!)
+    if (c + 1 < nchunks) {
+      const size_t off_n = (c + 1) * chunk_max;
+      const size_t len_n = (off_n + chunk_max <= bytes) ? chunk_max : (bytes - off_n);
+      offloadMemcpyAsyncDtoH(td->host_pinned_buf[nxt], (const char *)src_dev + off_n, len_n, s);
+      offloadEventRecord(td->dma_ev[nxt], s);
+    }
+    const size_t off_c = c * chunk_max;
+    const size_t len_c = (off_c + chunk_max <= bytes) ? chunk_max : (bytes - off_c);
+    offloadEventSynchronize(td->dma_ev[cur]);
+    fft_omp_memcpy((char *)dst_host + off_c, td->host_pinned_buf[cur], len_c);
+  }
+  td->dma_next_buf = 0;
 }
 
 // Fast 64-bit content fingerprint (safe across CELL_OPT in-place mutation or malloc address reuse)
@@ -2227,7 +2281,6 @@ void fft_gpu_r3dc1d_200_c(const double *din, double *zout, const int *ghatmap,
   const size_t yzp_ints = 2 * (size_t)nm * (size_t)np;
   const size_t yzp_bytes = sizeof(int) * (yzp_ints + (size_t)np);
   (void)map_bytes; ensure_memory_sizes(buf_bytes, sizeof(int));
-  ensure_yzp_size(yzp_bytes);
 
   static int prof_cnt = 0;
   int do_prof = 0;
@@ -2313,7 +2366,6 @@ void fft_gpu_c1dr3d_200_c(const double *zin, double *dout, const int *ghatmap,
   const size_t yzp_ints = 2 * (size_t)nm * (size_t)np;
   const size_t yzp_bytes = sizeof(int) * (yzp_ints + (size_t)np);
   (void)map_bytes; ensure_memory_sizes(buf_bytes, sizeof(int));
-  ensure_yzp_size(yzp_bytes);
 
   // 1. H2D active G-vectors + scatter + 1D FFT along x (result in buffer_dev_1: (mmax, nx_glob))
   if (nx_glob > 0 && ngpts > 0) {
@@ -2694,7 +2746,6 @@ void fft_gpu_xc_mgga_fused_200_c(
   const size_t yzp_ints = 2 * (size_t)nm * (size_t)np;
   const size_t yzp_bytes = sizeof(int) * (yzp_ints + (size_t)np);
   (void)map_bytes; ensure_memory_sizes(buf_bytes, sizeof(int));
-  ensure_yzp_size(yzp_bytes);
 
   const int n_arrays = 2 + (has_grad ? 4 : 0) + (has_tau ? 2 : 0);
   const size_t main_bytes = (nrpts_loc > 0) ? ((size_t)n_arrays * sizeof(double) * nrpts_loc) : sizeof(double);
@@ -2736,11 +2787,11 @@ void fft_gpu_xc_mgga_fused_200_c(
 
   const int *d_gmap = NULL;
   const double *d_gvec = NULL;
+  const int *d_yzp = NULL;
   double *d_acc_g = NULL;
 
   if (has_grad) {
-    offloadMemcpyAsyncHtoD(yzp_dev, yzp, sizeof(int) * yzp_ints, stream);
-    offloadMemcpyAsyncHtoD(yzp_dev + yzp_ints, nray, sizeof(int) * (size_t)np, stream);
+    d_yzp = fft_get_cached_yzp(yzp, nray, yzp_ints, np, stream);
     d_gmap = (ngpts > 0) ? fft_get_cached_ghatmap(ghatmap, sizeof(int) * (size_t)nmaps * (size_t)ngpts, stream) : ghatmap_dev;
     d_gvec = (ngpts > 0) ? fft_get_cached_gvec(g_vec, 3 * sizeof(double) * (size_t)ngpts, stream) : NULL;
     d_acc_g = (ngpts > 0) ? fft_ensure_accum_g(2 * sizeof(double) * (size_t)ngpts) : NULL;
@@ -2762,8 +2813,8 @@ void fft_gpu_xc_mgga_fused_200_c(
       if (nrpts_loc > 0) {
         offloadMemsetAsync(buffer_dev_1, 0, 2 * sizeof(double) * nrpts_loc, stream);
         if (nrpts_rr > 0) {
-          fft_gpu_launch_x_to_yz_unpack(buffer_dev_2, buffer_dev_1, yzp_dev,
-                                        yzp_dev + yzp_ints, ny, nz, nx_loc, nm, np, stream);
+          fft_gpu_launch_x_to_yz_unpack(buffer_dev_2, buffer_dev_1, d_yzp,
+                                        d_yzp + yzp_ints, ny, nz, nx_loc, nm, np, stream);
         }
         fft_gpu_1d(OFFLOAD_FFT_INVERSE, ny, nx_loc * nz, false, true,
                    ny, nx_loc * nz, buffer_dev_1, buffer_dev_2);
@@ -2851,8 +2902,8 @@ void fft_gpu_xc_mgga_fused_200_c(
         fft_gpu_1d(OFFLOAD_FFT_FORWARD, ny, nx_loc * nz, true, false,
                    nx_loc * nz, ny, buffer_dev_2, buffer_dev_1);
         if (nrpts_rr > 0) {
-          fft_gpu_launch_yz_to_x_pack(buffer_dev_1, buffer_dev_2, yzp_dev,
-                                      yzp_dev + yzp_ints, ny, nz, nx_loc, nm, np, stream);
+          fft_gpu_launch_yz_to_x_pack(buffer_dev_1, buffer_dev_2, d_yzp,
+                                      d_yzp + yzp_ints, ny, nz, nx_loc, nm, np, stream);
         }
       }
       fft_nccl_alltoallv_z(buffer_dev_2, f_scount, f_sdispl, buffer_dev_1, f_rcount, f_rdispl,
@@ -2875,8 +2926,8 @@ void fft_gpu_xc_mgga_fused_200_c(
     if (nrpts_loc > 0) {
       offloadMemsetAsync(buffer_dev_1, 0, 2 * sizeof(double) * nrpts_loc, stream);
       if (nrpts_rr > 0) {
-        fft_gpu_launch_x_to_yz_unpack(buffer_dev_2, buffer_dev_1, yzp_dev,
-                                      yzp_dev + yzp_ints, ny, nz, nx_loc, nm, np, stream);
+        fft_gpu_launch_x_to_yz_unpack(buffer_dev_2, buffer_dev_1, d_yzp,
+                                      d_yzp + yzp_ints, ny, nz, nx_loc, nm, np, stream);
       }
       fft_gpu_1d(OFFLOAD_FFT_INVERSE, ny, nx_loc * nz, false, true,
                  ny, nx_loc * nz, buffer_dev_1, buffer_dev_2);
@@ -2898,6 +2949,7 @@ void fft_gpu_xc_mgga_fused_200_c(
     }
   }
   offloadStreamSynchronize(stream);
+  xc_gpu_release_large_pools();
 }
 
 void fft_gpu_xc_mgga_fused_gspace_200_c(
@@ -2935,7 +2987,7 @@ void fft_gpu_xc_mgga_fused_gspace_200_c(
   static int prof_init = 0, do_prof = 0, prof_cnt = 0;
   if (!prof_init) {
     const char *env = getenv("CP2K_GPU_XC_PROFILE");
-    do_prof = (env != NULL && env[0] == 1) ? 1 : 0;
+    do_prof = (env != NULL && env[0] == '1') ? 1 : 0;
     prof_init = 1;
   }
   double t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0, t5 = 0, t6 = 0;
