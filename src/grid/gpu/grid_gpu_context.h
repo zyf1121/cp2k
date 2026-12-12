@@ -131,18 +131,31 @@ public:
   inline void copy_from_gpu(T *data__, offloadStream_t &stream__) {
     cp_assert(device_ptr_ != nullptr);
     cp_assert(data__ != nullptr);
-    offloadMemcpyAsyncDtoH(data__, device_ptr_, sizeof(T) * current_size_,
-                           stream__);
+    const size_t bytes = sizeof(T) * current_size_;
+    if (bytes >= 512 * 1024) {
+      offloadStreamSynchronize(stream__);
+      offload_d2h_lock();
+      offloadMemcpyAsyncDtoH(data__, device_ptr_, bytes, stream__);
+      offloadStreamSynchronize(stream__);
+      offload_d2h_unlock();
+    } else {
+      offloadMemcpyAsyncDtoH(data__, device_ptr_, bytes, stream__);
+    }
   }
 
   inline void copy_gpu_to_associated_host(offloadStream_t &stream__) {
     cp_assert(device_ptr_ != nullptr);
     cp_assert(host_ptr_ != nullptr);
-    // If the second assert fails it means that the object was created without
-    // host buffer. It should not happen in the current scenario
-
-    offloadMemcpyAsyncDtoH(host_ptr_, device_ptr_, sizeof(T) * current_size_,
-                           stream__);
+    const size_t bytes = sizeof(T) * current_size_;
+    if (bytes >= 512 * 1024) {
+      offloadStreamSynchronize(stream__);
+      offload_d2h_lock();
+      offloadMemcpyAsyncDtoH(host_ptr_, device_ptr_, bytes, stream__);
+      offloadStreamSynchronize(stream__);
+      offload_d2h_unlock();
+    } else {
+      offloadMemcpyAsyncDtoH(host_ptr_, device_ptr_, bytes, stream__);
+    }
   }
 
   inline void zero(offloadStream_t &stream__) {

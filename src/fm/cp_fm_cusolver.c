@@ -650,11 +650,22 @@ int cp_fm_gpu_dm_nt(int fortran_comm, int nprow, int npcol, int myprow,
                                     &alpha, dV, rows_p, dG, cols_p,
                                     &beta, dP, rows_p);
     cp_assert(st == CUBLAS_STATUS_SUCCESS);
-    CUDA_CHECK(cudaMemcpy2DAsync(p, (size_t)ldp * sizeof(double),
-                                 dP, (size_t)rows_p * sizeof(double),
-                                 (size_t)rows_p * sizeof(double), cols_p,
-                                 cudaMemcpyDeviceToHost, dm_stream));
-    CUDA_CHECK(cudaStreamSynchronize(dm_stream));
+    if ((size_t)rows_p * (size_t)cols_p * sizeof(double) >= 512 * 1024) {
+      CUDA_CHECK(cudaStreamSynchronize(dm_stream));
+      offload_d2h_lock();
+      CUDA_CHECK(cudaMemcpy2DAsync(p, (size_t)ldp * sizeof(double),
+                                   dP, (size_t)rows_p * sizeof(double),
+                                   (size_t)rows_p * sizeof(double), cols_p,
+                                   cudaMemcpyDeviceToHost, dm_stream));
+      CUDA_CHECK(cudaStreamSynchronize(dm_stream));
+      offload_d2h_unlock();
+    } else {
+      CUDA_CHECK(cudaMemcpy2DAsync(p, (size_t)ldp * sizeof(double),
+                                   dP, (size_t)rows_p * sizeof(double),
+                                   (size_t)rows_p * sizeof(double), cols_p,
+                                   cudaMemcpyDeviceToHost, dm_stream));
+      CUDA_CHECK(cudaStreamSynchronize(dm_stream));
+    }
     if (dG != dV) CUDA_CHECK(cudaFree(dG));
     CUDA_CHECK(cudaFree(dV));
     CUDA_CHECK(cudaFree(dP));

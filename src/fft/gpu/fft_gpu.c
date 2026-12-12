@@ -2027,9 +2027,15 @@ static void fft_h2d_fast(void *dst_dev, const void *src_host, const size_t bytes
 static void fft_d2h_fast(void *dst_host, const void *src_dev, const size_t bytes,
                          offloadStream_t s) {
   if (bytes == 0) return;
+  const int use_lock = (bytes >= 512 * 1024);
+  if (use_lock) {
+    offloadStreamSynchronize(s);
+    offload_d2h_lock();
+  }
   if (bytes < 1024 * 1024 || fft_is_host_pinned(dst_host)) {
     offloadMemcpyAsyncDtoH(dst_host, src_dev, bytes, s);
     offloadStreamSynchronize(s);
+    if (use_lock) offload_d2h_unlock();
     return;
   }
   gpu_thread_data *td = &gpu_data[GPU_THREAD_ID];
@@ -2065,6 +2071,7 @@ static void fft_d2h_fast(void *dst_host, const void *src_dev, const size_t bytes
     fft_omp_memcpy((char *)dst_host + off_c, td->host_pinned_buf[cur], len_c);
   }
   td->dma_next_buf = 0;
+  if (use_lock) offload_d2h_unlock();
 }
 
 // Fast 64-bit content fingerprint (safe across CELL_OPT in-place mutation or malloc address reuse)
@@ -2283,7 +2290,7 @@ void fft_gpu_r3dc1d_200_c(const double *din, double *zout, const int *ghatmap,
   (void)map_bytes; ensure_memory_sizes(buf_bytes, sizeof(int));
 
   static int prof_cnt = 0;
-  int do_prof = 0;
+  static int prof_env = -1; if (prof_env < 0) prof_env = (getenv("CP2K_FFT_PROF") != NULL); int do_prof = prof_env;
   int my_rk = 0;
   if (do_prof) { MPI_Comm_rank(MPI_Comm_f2c(fcomm), &my_rk); do_prof = (my_rk == 0); }
   double t0=0,t1=0,t2=0,t3=0,t4=0,t5=0,t6=0;

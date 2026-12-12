@@ -10,6 +10,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/file.h>
+#include <unistd.h>
 #include <string.h>
 
 #if defined(__OFFLOAD_CUDA)
@@ -236,4 +240,47 @@ void offload_device_synchronize(void) {
 #endif
 }
 
+
+static pthread_mutex_t d2h_local_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int d2h_lock_fd = -1;
+static int d2h_serialize_enabled = -1;
+
+static void d2h_lock_init_once(void) {
+  if (d2h_serialize_enabled >= 0) return;
+  const char *env = getenv("CP2K_GPU_SERIALIZE_D2H");
+  if (env != NULL && env[0] == '0') {
+    d2h_serialize_enabled = 0;
+    return;
+  }
+  if (offload_get_device_count() <= 1) {
+    d2h_serialize_enabled = 0;
+    return;
+  }
+  char path[128];
+  snprintf(path, sizeof(path), "/tmp/cp2k_d2h_lock_uid_%lu", (unsigned long)getuid());
+  int fd = open(path, O_CREAT | O_RDWR, 0600);
+  if (fd >= 0) {
+    d2h_lock_fd = fd;
+    d2h_serialize_enabled = 1;
+  } else {
+    d2h_serialize_enabled = 0;
+  }
+}
+
+void offload_d2h_lock(void) {
+  pthread_mutex_lock(&d2h_local_mtx);
+  d2h_lock_init_once();
+  if (d2h_serialize_enabled && d2h_lock_fd >= 0) {
+    (void)flock(d2h_lock_fd, LOCK_EX);
+  }
+}
+
+void offload_d2h_unlock(void) {
+  if (d2h_serialize_enabled && d2h_lock_fd >= 0) {
+    (void)flock(d2h_lock_fd, LOCK_UN);
+  }
+  pthread_mutex_unlock(&d2h_local_mtx);
+}
+
 // EOF
+

@@ -72,6 +72,13 @@ int offload_host_free(void *ptr__);
 
 void offload_device_synchronize(void);
 
+/*******************************************************************************
+ * \brief Node-local lock to serialize large concurrent GPU->Host (D2H) PCIe
+ *        transfers and avoid PCIe switch upstream credit-starvation collapse.
+ ******************************************************************************/
+void offload_d2h_lock(void);
+void offload_d2h_unlock(void);
+
 #ifdef __cplusplus
 }
 #endif
