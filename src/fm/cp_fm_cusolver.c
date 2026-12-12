@@ -9,6 +9,7 @@
 
 #include "../base/cp_assert.h"
 #include "../offload/offload_library.h"
+#include <cublas_v2.h>
 #include <cuComplex.h>
 #include <cuda_runtime.h>
 #include <cusolverDn.h>
@@ -451,8 +452,219 @@ static void solve_local(cusolverDnHandle_t h, int n, int lda, int nev, void *a,
  * 0 to fall back to distributed cusolverMp.
  ******************************************************************************/
 static cusolverDnHandle_t root_dn_handle = NULL;
+static cublasHandle_t root_cublas_handle = NULL;
 static cudaStream_t root_dn_stream = NULL;
 static int root_dn_device = -1;
+
+// Content-fingerprinted GPU Cholesky factor L of overlap matrix S (cached across SCF steps)
+static void *cached_L_dev = NULL;
+static int cached_L_n = 0;
+static int cached_L_cplx = 0;
+static int cached_L_dev_id = -1;
+static uint64_t cached_L_hash = 0;
+
+static uint64_t hash_local_mat(const void *ptr, int rows, int cols, int ld,
+                               size_t elem, int myprow, int mypcol) {
+  uint64_t h = 14695981039346656037ULL ^ ((uint64_t)myprow << 32) ^ (uint64_t)mypcol;
+  h ^= ((uint64_t)rows << 16) ^ (uint64_t)cols;
+  if (rows <= 0 || cols <= 0) return h;
+  const unsigned char *base = (const unsigned char *)ptr;
+  const int jstep = (cols > 64) ? (cols / 64) : 1;
+  const int istep = (rows > 64) ? (rows / 64) : 1;
+  for (int j = 0; j < cols; j += jstep) {
+    const unsigned char *colp = base + (size_t)j * (size_t)ld * elem;
+    for (int i = 0; i < rows; i += istep) {
+      uint64_t v = 0;
+      memcpy(&v, colp + (size_t)i * elem, sizeof(uint64_t));
+      h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    }
+  }
+  return h;
+}
+
+static void symmetrize_lower_to_upper(void *mat, int n, int is_complex) {
+  if (!is_complex) {
+    double *A = (double *)mat;
+#pragma omp parallel for schedule(static)
+    for (int j = 0; j < n; j++) {
+      for (int i = j + 1; i < n; i++) {
+        A[(size_t)i * (size_t)n + (size_t)j] = A[(size_t)j * (size_t)n + (size_t)i];
+      }
+    }
+  } else {
+    cuDoubleComplex *A = (cuDoubleComplex *)mat;
+#pragma omp parallel for schedule(static)
+    for (int j = 0; j < n; j++) {
+      for (int i = j + 1; i < n; i++) {
+        cuDoubleComplex v = A[(size_t)j * (size_t)n + (size_t)i];
+        A[(size_t)i * (size_t)n + (size_t)j] = make_cuDoubleComplex(v.x, -v.y);
+      }
+    }
+  }
+}
+
+/*******************************************************************************
+ * \brief 4-GPU parallel cuBLAS density-matrix product P = alpha * V * G^T
+ *        on a square BLACS grid (nprow == npcol, mb == nb, rsrc == csrc).
+ *        Returns 1 on success, 0 to fall back to DBCSR.
+ ******************************************************************************/
+int cp_fm_gpu_dm_nt(int fortran_comm, int nprow, int npcol, int myprow,
+                    int mypcol, int nao, int ncol, int mb, int nb, int rsrc,
+                    int csrc, const double *v, int ldv, const double *g,
+                    int ldg, int has_g, double alpha, double *p, int ldp) {
+  if (nprow != npcol || mb != nb || rsrc != csrc || nao < 512 || ncol <= 0)
+    return 0;
+  MPI_Comm comm = MPI_Comm_f2c(fortran_comm);
+  int rank = 0, nranks = 1;
+  MPI_Comm_rank(comm, &rank);
+  MPI_Comm_size(comm, &nranks);
+  if (nranks != nprow * npcol) return 0;
+
+  const int rows_p = cusolverMpNUMROC(nao, mb, myprow, rsrc, nprow);
+  const int cols_p = cusolverMpNUMROC(nao, nb, mypcol, csrc, npcol);
+  const int k_loc  = cusolverMpNUMROC(ncol, nb, mypcol, csrc, npcol);
+
+  // Check local GPU free memory (all ranks must agree)
+  const int dev = offload_get_chosen_device();
+  int can_run = (dev >= 0) ? 1 : 0;
+  if (can_run) {
+    offload_activate_chosen_device();
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+      const size_t need = ((size_t)rows_p * (size_t)ncol +
+                           (size_t)cols_p * (size_t)ncol +
+                           (size_t)rows_p * (size_t)cols_p) * sizeof(double) +
+                          (256ULL << 20);
+      if (free_b <= need) can_run = 0;
+    } else {
+      can_run = 0;
+    }
+  }
+  MPI_Allreduce(MPI_IN_PLACE, &can_run, 1, MPI_INT, MPI_MIN, comm);
+  if (!can_run) return 0;
+
+  // Map (prow, pcol) -> MPI rank in comm
+  int my_rc[2] = {myprow, mypcol};
+  int *all_rc = (int *)malloc(2 * (size_t)nranks * sizeof(int));
+  MPI_Allgather(my_rc, 2, MPI_INT, all_rc, 2, MPI_INT, comm);
+  int peer_rank = rank;
+  for (int r = 0; r < nranks; r++) {
+    if (all_rc[2 * r] == mypcol && all_rc[2 * r + 1] == myprow) {
+      peer_rank = r;
+      break;
+    }
+  }
+  free(all_rc);
+
+  // Row communicator: gather full ncol columns of V (and G if has_g) for our local rows
+  MPI_Comm row_comm;
+  MPI_Comm_split(comm, myprow, mypcol, &row_comm);
+  int *k_all = (int *)malloc((size_t)npcol * sizeof(int));
+  MPI_Allgather(&k_loc, 1, MPI_INT, k_all, 1, MPI_INT, row_comm);
+  int *rcnts = (int *)malloc((size_t)npcol * sizeof(int));
+  int *rdispls = (int *)malloc((size_t)npcol * sizeof(int));
+  int tot_k = 0;
+  for (int c = 0; c < npcol; c++) {
+    rcnts[c] = rows_p * k_all[c];
+    rdispls[c] = rows_p * tot_k;
+    tot_k += k_all[c];
+  }
+  cp_assert(tot_k == ncol);
+
+  double *loc_pack = (rows_p > 0 && k_loc > 0)
+                         ? (double *)malloc((size_t)rows_p * (size_t)k_loc * sizeof(double))
+                         : NULL;
+  double *v_row = (rows_p > 0)
+                      ? (double *)malloc((size_t)rows_p * (size_t)ncol * sizeof(double))
+                      : NULL;
+  for (int j = 0; j < k_loc; j++) {
+    memcpy(loc_pack + (size_t)j * (size_t)rows_p,
+           v + (size_t)j * (size_t)ldv, (size_t)rows_p * sizeof(double));
+  }
+  MPI_Allgatherv(loc_pack, rows_p * k_loc, MPI_DOUBLE, v_row, rcnts, rdispls,
+                 MPI_DOUBLE, row_comm);
+
+  double *g_row = NULL;
+  if (has_g) {
+    g_row = (rows_p > 0)
+                ? (double *)malloc((size_t)rows_p * (size_t)ncol * sizeof(double))
+                : NULL;
+    for (int j = 0; j < k_loc; j++) {
+      memcpy(loc_pack + (size_t)j * (size_t)rows_p,
+             g + (size_t)j * (size_t)ldg, (size_t)rows_p * sizeof(double));
+    }
+    MPI_Allgatherv(loc_pack, rows_p * k_loc, MPI_DOUBLE, g_row, rcnts, rdispls,
+                   MPI_DOUBLE, row_comm);
+  }
+  free(loc_pack);
+  free(k_all);
+  free(rcnts);
+  free(rdispls);
+  MPI_Comm_free(&row_comm);
+
+  const double *g_src = has_g ? g_row : v_row;
+  double *g_col = NULL;
+  const double *g_use = NULL;
+  if (myprow == mypcol) {
+    g_use = g_src;
+  } else {
+    g_col = (cols_p > 0)
+                ? (double *)malloc((size_t)cols_p * (size_t)ncol * sizeof(double))
+                : NULL;
+    MPI_Sendrecv(g_src, rows_p * ncol, MPI_DOUBLE, peer_rank, 701,
+                 g_col, cols_p * ncol, MPI_DOUBLE, peer_rank, 701,
+                 comm, MPI_STATUS_IGNORE);
+    g_use = g_col;
+  }
+
+  // Launch cuBLAS DGEMM on each rank's own V100 in parallel!
+  if (rows_p > 0 && cols_p > 0) {
+    static cublasHandle_t dm_cublas = NULL;
+    static cudaStream_t dm_stream = NULL;
+    static int dm_dev = -1;
+    offload_activate_chosen_device();
+    if (dm_cublas == NULL || dm_dev != dev) {
+      if (dm_cublas) cublasDestroy(dm_cublas);
+      if (dm_stream) CUDA_CHECK(cudaStreamDestroy(dm_stream));
+      CUDA_CHECK(cudaStreamCreate(&dm_stream));
+      cublasCreate(&dm_cublas);
+      cublasSetStream(dm_cublas, dm_stream);
+      dm_dev = dev;
+    }
+    double *dV = NULL, *dG = NULL, *dP = NULL;
+    const size_t szV = (size_t)rows_p * (size_t)ncol * sizeof(double);
+    const size_t szG = (size_t)cols_p * (size_t)ncol * sizeof(double);
+    const size_t szP = (size_t)rows_p * (size_t)cols_p * sizeof(double);
+    CUDA_CHECK(cudaMalloc((void **)&dV, szV));
+    CUDA_CHECK(cudaMalloc((void **)&dP, szP));
+    CUDA_CHECK(cudaMemcpyAsync(dV, v_row, szV, cudaMemcpyHostToDevice, dm_stream));
+    if (g_use == v_row) {
+      dG = dV;
+    } else {
+      CUDA_CHECK(cudaMalloc((void **)&dG, szG));
+      CUDA_CHECK(cudaMemcpyAsync(dG, g_use, szG, cudaMemcpyHostToDevice, dm_stream));
+    }
+    const double beta = 0.0;
+    cublasStatus_t st = cublasDgemm(dm_cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                                    rows_p, cols_p, ncol,
+                                    &alpha, dV, rows_p, dG, cols_p,
+                                    &beta, dP, rows_p);
+    cp_assert(st == CUBLAS_STATUS_SUCCESS);
+    CUDA_CHECK(cudaMemcpy2DAsync(p, (size_t)ldp * sizeof(double),
+                                 dP, (size_t)rows_p * sizeof(double),
+                                 (size_t)rows_p * sizeof(double), cols_p,
+                                 cudaMemcpyDeviceToHost, dm_stream));
+    CUDA_CHECK(cudaStreamSynchronize(dm_stream));
+    if (dG != dV) CUDA_CHECK(cudaFree(dG));
+    CUDA_CHECK(cudaFree(dV));
+    CUDA_CHECK(cudaFree(dP));
+  }
+
+  free(v_row);
+  free(g_row);
+  free(g_col);
+  return 1;
+}
 
 static void bc_unpack_to_global(unsigned char *glob, const unsigned char *loc,
                                 int n, int mb, int nb, int rsrc, int csrc,
@@ -577,7 +789,24 @@ static int try_solve_root_dense(MPI_Comm comm, int n, int mb, int nb, int rsrc,
     }
   }
 
+  // Check if overlap matrix B (S) matches our GPU-cached Cholesky factor L!
+  uint64_t b_hash = 0;
+  int use_cached_L = 0;
   if (generalized) {
+    uint64_t loc_h = hash_local_mat(b, rows, cols, ldb, elem, myprow, mypcol);
+    MPI_Allreduce(&loc_h, &b_hash, 1, MPI_UINT64_T, MPI_BXOR, comm);
+    if (rank == 0) {
+      const int dev = offload_get_chosen_device();
+      if (cached_L_dev != NULL && cached_L_n == n &&
+          cached_L_cplx == is_complex && cached_L_dev_id == dev &&
+          cached_L_hash == b_hash) {
+        use_cached_L = 1;
+      }
+    }
+    MPI_Bcast(&use_cached_L, 1, MPI_INT, 0, comm);
+  }
+
+  if (generalized && !use_cached_L) {
     for (int j = 0; j < cols; j++) {
       memcpy(loc_buf + (size_t)j * (size_t)rows * elem,
              (const unsigned char *)b + (size_t)j * (size_t)ldb * elem,
@@ -601,44 +830,119 @@ static int try_solve_root_dense(MPI_Comm comm, int n, int mb, int nb, int rsrc,
     offload_activate_chosen_device();
     if (root_dn_handle == NULL || root_dn_device != dev) {
       if (root_dn_handle) CUSOLVER_CHECK(cusolverDnDestroy(root_dn_handle));
+      if (root_cublas_handle) cublasDestroy(root_cublas_handle);
       if (root_dn_stream) CUDA_CHECK(cudaStreamDestroy(root_dn_stream));
       CUDA_CHECK(cudaStreamCreate(&root_dn_stream));
       CUSOLVER_CHECK(cusolverDnCreate(&root_dn_handle));
       CUSOLVER_CHECK(cusolverDnSetStream(root_dn_handle, root_dn_stream));
+      cublasCreate(&root_cublas_handle);
+      cublasSetStream(root_cublas_handle, root_dn_stream);
       root_dn_device = dev;
     }
     const size_t align = 256;
     const size_t mat_bytes = (size_t)n * (size_t)n * elem;
     const size_t pitch = (mat_bytes + align - 1) / align * align;
     const size_t wbytes = (size_t)n * sizeof(double);
-    const int nmats = 1 + generalized;
     unsigned char *storage = NULL;
-    CUDA_CHECK(cudaMalloc((void **)&storage, nmats * pitch + wbytes + sizeof(int)));
+    CUDA_CHECK(cudaMalloc((void **)&storage, pitch + wbytes + sizeof(int)));
     void *a_dev = storage;
-    void *b_dev = generalized ? (storage + pitch) : NULL;
-    double *w_dev = (double *)(storage + nmats * pitch);
+    double *w_dev = (double *)(storage + pitch);
     int *info_dev = (int *)(w_dev + n);
 
-    CUDA_CHECK(cudaMemcpyAsync(a_dev, glob_a, mat_bytes, cudaMemcpyHostToDevice, root_dn_stream));
+    if (generalized && !use_cached_L) {
+      if (cached_L_dev != NULL) {
+        CUDA_CHECK(cudaFree(cached_L_dev));
+        cached_L_dev = NULL;
+      }
+      CUDA_CHECK(cudaMalloc(&cached_L_dev, mat_bytes));
+      CUDA_CHECK(cudaMemcpyAsync(cached_L_dev, glob_b, mat_bytes, cudaMemcpyHostToDevice, root_dn_stream));
+      int potrf_lw = 0;
+      if (!is_complex) {
+        CUSOLVER_CHECK(cusolverDnDpotrf_bufferSize(root_dn_handle, CUBLAS_FILL_MODE_LOWER, n, (double *)cached_L_dev, n, &potrf_lw));
+      } else {
+        CUSOLVER_CHECK(cusolverDnZpotrf_bufferSize(root_dn_handle, CUBLAS_FILL_MODE_LOWER, n, (cuDoubleComplex *)cached_L_dev, n, &potrf_lw));
+      }
+      void *pwork = NULL;
+      CUDA_CHECK(cudaMalloc(&pwork, (size_t)(potrf_lw > 0 ? potrf_lw : 1) * elem));
+      if (!is_complex) {
+        CUSOLVER_CHECK(cusolverDnDpotrf(root_dn_handle, CUBLAS_FILL_MODE_LOWER, n, (double *)cached_L_dev, n, (double *)pwork, potrf_lw, info_dev));
+      } else {
+        CUSOLVER_CHECK(cusolverDnZpotrf(root_dn_handle, CUBLAS_FILL_MODE_LOWER, n, (cuDoubleComplex *)cached_L_dev, n, (cuDoubleComplex *)pwork, potrf_lw, info_dev));
+      }
+      CUDA_CHECK(cudaMemcpyAsync(&info, info_dev, sizeof(info), cudaMemcpyDeviceToHost, root_dn_stream));
+      CUDA_CHECK(cudaStreamSynchronize(root_dn_stream));
+      CUDA_CHECK(cudaFree(pwork));
+      cp_assert(info == 0);
+      cached_L_n = n;
+      cached_L_cplx = is_complex;
+      cached_L_dev_id = dev;
+      cached_L_hash = b_hash;
+    }
+
     if (generalized) {
-      CUDA_CHECK(cudaMemcpyAsync(b_dev, glob_b, mat_bytes, cudaMemcpyHostToDevice, root_dn_stream));
+      // Symmetrize lower -> upper in glob_a, then A' = L^{-1} A L^{-H} on GPU via cuBLAS TRSM
+      symmetrize_lower_to_upper(glob_a, n, is_complex);
+      CUDA_CHECK(cudaMemcpyAsync(a_dev, glob_a, mat_bytes, cudaMemcpyHostToDevice, root_dn_stream));
+      if (!is_complex) {
+        const double one = 1.0;
+        cp_assert(cublasDtrsm(root_cublas_handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER,
+                              CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT, n, n, &one,
+                              (const double *)cached_L_dev, n, (double *)a_dev, n) == CUBLAS_STATUS_SUCCESS);
+        cp_assert(cublasDtrsm(root_cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER,
+                              CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, n, n, &one,
+                              (const double *)cached_L_dev, n, (double *)a_dev, n) == CUBLAS_STATUS_SUCCESS);
+      } else {
+        const cuDoubleComplex one = make_cuDoubleComplex(1.0, 0.0);
+        cp_assert(cublasZtrsm(root_cublas_handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER,
+                              CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT, n, n, &one,
+                              (const cuDoubleComplex *)cached_L_dev, n, (cuDoubleComplex *)a_dev, n) == CUBLAS_STATUS_SUCCESS);
+        cp_assert(cublasZtrsm(root_cublas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER,
+                              CUBLAS_OP_C, CUBLAS_DIAG_NON_UNIT, n, n, &one,
+                              (const cuDoubleComplex *)cached_L_dev, n, (cuDoubleComplex *)a_dev, n) == CUBLAS_STATUS_SUCCESS);
+      }
+      // Standard symmetric/Hermitian eigensolve on reduced A'
+      void *dwork = NULL;
+      solve_local(root_dn_handle, n, n, n, a_dev, NULL, w_dev, info_dev, dtype,
+                  elem, CUBLAS_FILL_MODE_LOWER, &dwork, &found);
+      found = nev;
+      // Back-transform ONLY the nev requested eigenvectors: Z = L^{-H} V
+      const int z_out_cols = nev;
+      if (z_out_cols > 0) {
+        if (!is_complex) {
+          const double one = 1.0;
+          cp_assert(cublasDtrsm(root_cublas_handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER,
+                                CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, n, z_out_cols, &one,
+                                (const double *)cached_L_dev, n, (double *)a_dev, n) == CUBLAS_STATUS_SUCCESS);
+        } else {
+          const cuDoubleComplex one = make_cuDoubleComplex(1.0, 0.0);
+          cp_assert(cublasZtrsm(root_cublas_handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER,
+                                CUBLAS_OP_C, CUBLAS_DIAG_NON_UNIT, n, z_out_cols, &one,
+                                (const cuDoubleComplex *)cached_L_dev, n, (cuDoubleComplex *)a_dev, n) == CUBLAS_STATUS_SUCCESS);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(glob_a, a_dev, (size_t)n * (size_t)z_out_cols * elem,
+                                   cudaMemcpyDeviceToHost, root_dn_stream));
+      }
+      CUDA_CHECK(cudaMemcpyAsync(&info, info_dev, sizeof(info), cudaMemcpyDeviceToHost, root_dn_stream));
+      if (nev > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(w, w_dev, (size_t)nev * sizeof(double),
+                                   cudaMemcpyDeviceToHost, root_dn_stream));
+      }
+      CUDA_CHECK(cudaStreamSynchronize(root_dn_stream));
+      CUDA_CHECK(cudaFree(dwork));
+    } else {
+      CUDA_CHECK(cudaMemcpyAsync(a_dev, glob_a, mat_bytes, cudaMemcpyHostToDevice, root_dn_stream));
+      void *dwork = NULL;
+      solve_local(root_dn_handle, n, n, nev, a_dev, NULL, w_dev, info_dev, dtype,
+                  elem, CUBLAS_FILL_MODE_UPPER, &dwork, &found);
+      CUDA_CHECK(cudaMemcpyAsync(&info, info_dev, sizeof(info), cudaMemcpyDeviceToHost, root_dn_stream));
+      CUDA_CHECK(cudaMemcpyAsync(glob_a, a_dev, mat_bytes, cudaMemcpyDeviceToHost, root_dn_stream));
+      if (nev > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(w, w_dev, (size_t)nev * sizeof(double),
+                                   cudaMemcpyDeviceToHost, root_dn_stream));
+      }
+      CUDA_CHECK(cudaStreamSynchronize(root_dn_stream));
+      CUDA_CHECK(cudaFree(dwork));
     }
-    void *dwork = NULL;
-    const cublasFillMode_t uplo = generalized ? CUBLAS_FILL_MODE_LOWER : CUBLAS_FILL_MODE_UPPER;
-    solve_local(root_dn_handle, n, n, nev, a_dev, b_dev, w_dev, info_dev, dtype,
-                elem, uplo, &dwork, &found);
-    CUDA_CHECK(cudaMemcpyAsync(&info, info_dev, sizeof(info), cudaMemcpyDeviceToHost, root_dn_stream));
-    const size_t z_out_cols = generalized ? (size_t)nev : (size_t)n;
-    if (z_out_cols > 0) {
-      CUDA_CHECK(cudaMemcpyAsync(glob_a, a_dev, (size_t)n * z_out_cols * elem,
-                                 cudaMemcpyDeviceToHost, root_dn_stream));
-    }
-    if (nev > 0) {
-      CUDA_CHECK(cudaMemcpyAsync(w, w_dev, (size_t)nev * sizeof(double),
-                                 cudaMemcpyDeviceToHost, root_dn_stream));
-    }
-    CUDA_CHECK(cudaStreamSynchronize(root_dn_stream));
-    CUDA_CHECK(cudaFree(dwork));
     CUDA_CHECK(cudaFree(storage));
 
     for (int r = 0; r < nranks; r++) {

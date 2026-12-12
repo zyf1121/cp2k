@@ -12,6 +12,11 @@
 !> \author JGH (2020-01)
 ! **************************************************************************************************
 MODULE qs_density_matrices
+   USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
+                                              C_INT,&
+                                              C_LOC,&
+                                              C_NULL_PTR,&
+                                              C_PTR
    USE cp_blacs_env,                    ONLY: cp_blacs_env_type
    USE cp_dbcsr_api,                    ONLY: dbcsr_copy,&
                                               dbcsr_multiply,&
@@ -90,6 +95,23 @@ CONTAINS
       REAL(KIND=dp)                                      :: alpha
       TYPE(cp_fm_type)                                   :: fm_tmp
       TYPE(dbcsr_type)                                   :: dbcsr_tmp
+#if defined(__CUSOLVERMP)
+      INTEGER                                            :: nao, mb, nb, nprow, npcol, myprow, mypcol, rsrc, csrc, &
+                                                            ldv, ldg, ldp, used_gpu_dm
+      TYPE(cp_fm_struct_type), POINTER                   :: fm_p_struct
+      TYPE(cp_fm_type)                                   :: fm_p
+      INTERFACE
+         FUNCTION cp_fm_gpu_dm_nt_c(fcomm, nprow, npcol, myprow, mypcol, nao, ncol, mb, nb, rsrc, csrc, &
+                                    v, ldv, g, ldg, has_g, alpha, p, ldp) BIND(C, name="cp_fm_gpu_dm_nt")
+            IMPORT C_INT, C_DOUBLE, C_PTR
+            INTEGER(KIND=C_INT), VALUE :: fcomm, nprow, npcol, myprow, mypcol, nao, ncol, mb, nb, rsrc, csrc
+            TYPE(C_PTR), VALUE         :: v, g, p
+            INTEGER(KIND=C_INT), VALUE :: ldv, ldg, has_g, ldp
+            REAL(KIND=C_DOUBLE), VALUE :: alpha
+            INTEGER(KIND=C_INT)        :: cp_fm_gpu_dm_nt_c
+         END FUNCTION cp_fm_gpu_dm_nt_c
+      END INTERFACE
+#endif
 
       CALL timeset(routineN, handle)
 
@@ -119,11 +141,51 @@ CONTAINS
             CALL cp_fm_to_fm(mo_set%mo_coeff, fm_tmp)
             CALL cp_fm_column_scale(fm_tmp, mo_set%occupation_numbers(1:mo_set%homo))
             alpha = 1.0_dp
+#if defined(__CUSOLVERMP)
+            used_gpu_dm = 0
+            CALL cp_fm_get_info(mo_set%mo_coeff, nrow_global=nao, nrow_block=mb, ncol_block=nb)
+            nprow = mo_set%mo_coeff%matrix_struct%context%num_pe(1)
+            npcol = mo_set%mo_coeff%matrix_struct%context%num_pe(2)
+            myprow = mo_set%mo_coeff%matrix_struct%context%mepos(1)
+            mypcol = mo_set%mo_coeff%matrix_struct%context%mepos(2)
+            rsrc = mo_set%mo_coeff%matrix_struct%descriptor(7)
+            csrc = mo_set%mo_coeff%matrix_struct%descriptor(8)
+            IF (nprow == npcol .AND. mb == nb .AND. rsrc == csrc .AND. nao >= 512 .AND. mo_set%homo > 0) THEN
+               CALL cp_fm_struct_create(fm_p_struct, context=mo_set%mo_coeff%matrix_struct%context, &
+                                        nrow_global=nao, ncol_global=nao, nrow_block=mb, ncol_block=nb, &
+                                        para_env=mo_set%mo_coeff%matrix_struct%para_env)
+               CALL cp_fm_create(fm_p, fm_p_struct)
+               CALL cp_fm_struct_release(fm_p_struct)
+               ldv = MAX(1, SIZE(mo_set%mo_coeff%local_data, 1))
+               ldg = MAX(1, SIZE(fm_tmp%local_data, 1))
+               ldp = MAX(1, SIZE(fm_p%local_data, 1))
+               used_gpu_dm = cp_fm_gpu_dm_nt_c( &
+                             INT(mo_set%mo_coeff%matrix_struct%para_env%get_handle(), C_INT), &
+                             INT(nprow, C_INT), INT(npcol, C_INT), INT(myprow, C_INT), INT(mypcol, C_INT), &
+                             INT(nao, C_INT), INT(mo_set%homo, C_INT), INT(mb, C_INT), INT(nb, C_INT), &
+                             INT(rsrc, C_INT), INT(csrc, C_INT), &
+                             C_LOC(mo_set%mo_coeff%local_data), INT(ldv, C_INT), &
+                             C_LOC(fm_tmp%local_data), INT(ldg, C_INT), 1_C_INT, &
+                             REAL(alpha, C_DOUBLE), C_LOC(fm_p%local_data), INT(ldp, C_INT))
+               IF (used_gpu_dm /= 0) THEN
+                  CALL copy_fm_to_dbcsr(fm_p, density_matrix, keep_sparsity=my_retain_sparsity)
+               END IF
+               CALL cp_fm_release(fm_p)
+            END IF
+            IF (used_gpu_dm == 0) THEN
+               CALL cp_dbcsr_plus_fm_fm_t(sparse_matrix=density_matrix, &
+                                          matrix_v=mo_set%mo_coeff, &
+                                          matrix_g=fm_tmp, &
+                                          ncol=mo_set%homo, &
+                                          alpha=alpha)
+            END IF
+#else
             CALL cp_dbcsr_plus_fm_fm_t(sparse_matrix=density_matrix, &
                                        matrix_v=mo_set%mo_coeff, &
                                        matrix_g=fm_tmp, &
                                        ncol=mo_set%homo, &
                                        alpha=alpha)
+#endif
             CALL cp_fm_release(fm_tmp)
          END IF
       ELSE
@@ -133,10 +195,48 @@ CONTAINS
                                 last_k=mo_set%homo)
          ELSE
             alpha = mo_set%maxocc
+#if defined(__CUSOLVERMP)
+            used_gpu_dm = 0
+            CALL cp_fm_get_info(mo_set%mo_coeff, nrow_global=nao, nrow_block=mb, ncol_block=nb)
+            nprow = mo_set%mo_coeff%matrix_struct%context%num_pe(1)
+            npcol = mo_set%mo_coeff%matrix_struct%context%num_pe(2)
+            myprow = mo_set%mo_coeff%matrix_struct%context%mepos(1)
+            mypcol = mo_set%mo_coeff%matrix_struct%context%mepos(2)
+            rsrc = mo_set%mo_coeff%matrix_struct%descriptor(7)
+            csrc = mo_set%mo_coeff%matrix_struct%descriptor(8)
+            IF (nprow == npcol .AND. mb == nb .AND. rsrc == csrc .AND. nao >= 512 .AND. mo_set%homo > 0) THEN
+               CALL cp_fm_struct_create(fm_p_struct, context=mo_set%mo_coeff%matrix_struct%context, &
+                                        nrow_global=nao, ncol_global=nao, nrow_block=mb, ncol_block=nb, &
+                                        para_env=mo_set%mo_coeff%matrix_struct%para_env)
+               CALL cp_fm_create(fm_p, fm_p_struct)
+               CALL cp_fm_struct_release(fm_p_struct)
+               ldv = MAX(1, SIZE(mo_set%mo_coeff%local_data, 1))
+               ldp = MAX(1, SIZE(fm_p%local_data, 1))
+               used_gpu_dm = cp_fm_gpu_dm_nt_c( &
+                             INT(mo_set%mo_coeff%matrix_struct%para_env%get_handle(), C_INT), &
+                             INT(nprow, C_INT), INT(npcol, C_INT), INT(myprow, C_INT), INT(mypcol, C_INT), &
+                             INT(nao, C_INT), INT(mo_set%homo, C_INT), INT(mb, C_INT), INT(nb, C_INT), &
+                             INT(rsrc, C_INT), INT(csrc, C_INT), &
+                             C_LOC(mo_set%mo_coeff%local_data), INT(ldv, C_INT), &
+                             C_NULL_PTR, 1_C_INT, 0_C_INT, &
+                             REAL(alpha, C_DOUBLE), C_LOC(fm_p%local_data), INT(ldp, C_INT))
+               IF (used_gpu_dm /= 0) THEN
+                  CALL copy_fm_to_dbcsr(fm_p, density_matrix, keep_sparsity=my_retain_sparsity)
+               END IF
+               CALL cp_fm_release(fm_p)
+            END IF
+            IF (used_gpu_dm == 0) THEN
+               CALL cp_dbcsr_plus_fm_fm_t(sparse_matrix=density_matrix, &
+                                          matrix_v=mo_set%mo_coeff, &
+                                          ncol=mo_set%homo, &
+                                          alpha=alpha)
+            END IF
+#else
             CALL cp_dbcsr_plus_fm_fm_t(sparse_matrix=density_matrix, &
                                        matrix_v=mo_set%mo_coeff, &
                                        ncol=mo_set%homo, &
                                        alpha=alpha)
+#endif
          END IF
       END IF
 

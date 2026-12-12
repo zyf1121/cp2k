@@ -98,11 +98,7 @@ CONTAINS
                        "exchange on (cuda) GPUs /r", &
                        "both: temporary debug option, will run both libint and libGint and "// &
                        "check if the fock matrix is within tolerance"), &
-#if defined(__LIBGINT)
-         default_i_val=hfx_library_is_libGint)
-#else
          default_i_val=hfx_library_is_libint)
-#endif
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
