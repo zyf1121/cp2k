@@ -2781,6 +2781,12 @@ static xc_func_type *xc_gpu_get_cached_func(const int func_id, const int fam,
   return &xc_gpu_func_cache[slot].func;
 }
 
+static double xc_gpu_custom_params[16] = {0.0};
+void fft_gpu_xc_set_func_params_c(const double *params, const int nf) {
+  int lim = (nf > 16) ? 16 : nf;
+  for (int i = 0; i < lim; i++) xc_gpu_custom_params[i] = params[i];
+  for (int i = lim; i < 16; i++) xc_gpu_custom_params[i] = 0.0;
+}
 static double *xc_gpu_pool_dev = NULL;
 static size_t xc_gpu_pool_bytes = 0;
 static double *xc_gpu_chunk_dev = NULL;
@@ -2989,7 +2995,7 @@ void fft_gpu_xc_mgga_fused_200_c(
   if (nrpts_loc > 0) {
     xc_func_type *funcs[XC_GPU_FUNC_CACHE_MAX];
     for (int f = 0; f < nfuncs; f++) {
-      funcs[f] = xc_gpu_get_cached_func(func_ids[f], func_fams[f], rho_cutoff, tau_cutoff);
+      funcs[f] = (func_fams[f] >= 10) ? NULL : xc_gpu_get_cached_func(func_ids[f], func_fams[f], rho_cutoff, tau_cutoff);
     }
     for (size_t off = 0; off < nrpts_loc; off += chunk_eff) {
       const size_t nb = (off + chunk_eff <= nrpts_loc) ? chunk_eff : (nrpts_loc - off);
@@ -3004,12 +3010,21 @@ void fft_gpu_xc_mgga_fused_200_c(
 
       for (int f = 0; f < nfuncs; f++) {
         const int fam = func_fams[f];
+        int acc_fam = fam;
         if (fam == 2) {
           xc_mgga_exc_vxc(funcs[f], nb, d_rho + off, d_c_sigma, d_c_lapl, d_c_tau_p,
                           d_c_zk, d_c_vrho, d_c_vsig, d_c_vlapl, d_c_vtau);
         } else if (fam == 1) {
           xc_gga_exc_vxc(funcs[f], nb, d_rho + off, d_c_sigma,
                          d_c_zk, d_c_vrho, d_c_vsig);
+        } else if (fam == 10) {
+          fft_gpu_launch_xc_pbe_hole_t_c_lr(d_rho + off, d_c_sigma, d_c_zk, d_c_vrho, d_c_vsig,
+                                            xc_gpu_custom_params[f], rho_cutoff, 1.0e-10, (int)nb, NULL);
+          acc_fam = 1;
+        } else if (fam == 11) {
+          fft_gpu_launch_xc_xwpbe0(d_rho + off, d_c_sigma, d_c_zk, d_c_vrho, d_c_vsig,
+                                   rho_cutoff, (int)nb, NULL);
+          acc_fam = 1;
         } else {
           xc_lda_exc_vxc(funcs[f], nb, d_rho + off, d_c_zk, d_c_vrho);
         }
@@ -3018,7 +3033,7 @@ void fft_gpu_xc_mgga_fused_200_c(
             d_c_zk, d_c_vrho, d_c_vsig, d_c_vtau,
             d_vrho + off, has_grad ? (d_vsigma + off) : NULL,
             has_tau ? (d_vtau + off) : NULL,
-            d_exc_sum, fam, func_scales[f], rho_cutoff, tau_cutoff, (int)nb, NULL);
+            d_exc_sum, acc_fam, func_scales[f], rho_cutoff, tau_cutoff, (int)nb, NULL);
       }
     }
     offloadStreamSynchronize(NULL);
@@ -3295,7 +3310,7 @@ void fft_gpu_xc_mgga_fused_gspace_200_c(
   if (nrpts_loc > 0) {
     xc_func_type *funcs[XC_GPU_FUNC_CACHE_MAX];
     for (int f = 0; f < nfuncs; f++) {
-      funcs[f] = xc_gpu_get_cached_func(func_ids[f], func_fams[f], rho_cutoff, tau_cutoff);
+      funcs[f] = (func_fams[f] >= 10) ? NULL : xc_gpu_get_cached_func(func_ids[f], func_fams[f], rho_cutoff, tau_cutoff);
     }
     for (size_t off = 0; off < nrpts_loc; off += chunk_eff) {
       const size_t nb = (off + chunk_eff <= nrpts_loc) ? chunk_eff : (nrpts_loc - off);
@@ -3314,12 +3329,21 @@ void fft_gpu_xc_mgga_fused_gspace_200_c(
 
       for (int f = 0; f < nfuncs; f++) {
         const int fam = func_fams[f];
+        int acc_fam = fam;
         if (fam == 2) {
           xc_mgga_exc_vxc(funcs[f], nb, d_rho + off, d_c_sigma, d_c_lapl, d_c_tau_p,
                           d_c_zk, d_c_vrho, d_c_vsig, d_c_vlapl, d_c_vtau);
         } else if (fam == 1) {
           xc_gga_exc_vxc(funcs[f], nb, d_rho + off, d_c_sigma,
                          d_c_zk, d_c_vrho, d_c_vsig);
+        } else if (fam == 10) {
+          fft_gpu_launch_xc_pbe_hole_t_c_lr(d_rho + off, d_c_sigma, d_c_zk, d_c_vrho, d_c_vsig,
+                                            xc_gpu_custom_params[f], rho_cutoff, 1.0e-10, (int)nb, NULL);
+          acc_fam = 1;
+        } else if (fam == 11) {
+          fft_gpu_launch_xc_xwpbe0(d_rho + off, d_c_sigma, d_c_zk, d_c_vrho, d_c_vsig,
+                                   rho_cutoff, (int)nb, NULL);
+          acc_fam = 1;
         } else {
           xc_lda_exc_vxc(funcs[f], nb, d_rho + off, d_c_zk, d_c_vrho);
         }
@@ -3328,7 +3352,7 @@ void fft_gpu_xc_mgga_fused_gspace_200_c(
             d_c_zk, d_c_vrho, d_c_vsig, d_c_vtau,
             d_c_vrho_acc, has_grad ? d_c_vsigma_acc : NULL,
             has_tau ? d_c_vtau_acc : NULL,
-            d_exc_sum, fam, func_scales[f], rho_cutoff, tau_cutoff, (int)nb, NULL);
+            d_exc_sum, acc_fam, func_scales[f], rho_cutoff, tau_cutoff, (int)nb, NULL);
       }
 
       if (has_grad) {

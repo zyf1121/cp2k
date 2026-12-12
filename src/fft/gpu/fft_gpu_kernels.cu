@@ -889,6 +889,9 @@ void fft_gpu_launch_xc_scale_drho_uks(
       gax, gay, gaz, gbx, gby, gbz, vsaa, vsab, vsbb, drho_cutoff, virial6_dev, n);
 }
 
+
+#include "xc_pbe_hole_gpu.cuh"
+
 #endif // defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
 
 // EOF

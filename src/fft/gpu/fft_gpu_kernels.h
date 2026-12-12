@@ -144,6 +144,14 @@ void fft_gpu_launch_xc_scale_drho_uks(
     const double drho_cutoff, double *virial6_dev, const int n,
     offloadStream_t stream);
 
+void fft_gpu_launch_xc_pbe_hole_t_c_lr(const double *rho, const double *sigma,
+                                       double *zk, double *vrho, double *vsigma,
+                                       double R, double eps_rho, double eps_drho,
+                                       int n, offloadStream_t stream);
+void fft_gpu_launch_xc_xwpbe0(const double *rho, const double *sigma,
+                              double *zk, double *vrho, double *vsigma,
+                              double eps_rho, int n, offloadStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

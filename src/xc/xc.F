@@ -64,7 +64,8 @@ MODULE xc
                              xc_functionals_get_needs
    USE skala_model_selection, ONLY: xc_section_uses_gauxc
 #if defined(__LIBXC)
-   USE fft_gpu, ONLY: fft_gpu_xc_mgga_fused_ps, fft_gpu_xc_mgga_fused_gspace_ps, fft_gpu_xc_mgga_fused_uks_gspace_ps
+   USE fft_gpu, ONLY: fft_gpu_xc_mgga_fused_ps, fft_gpu_xc_mgga_fused_gspace_ps, fft_gpu_xc_mgga_fused_uks_gspace_ps, &
+                      fft_gpu_xc_set_func_params
    USE input_constants, ONLY: do_libxc_cpu
    USE input_section_types, ONLY: section_vals_get_subs_vals2
    USE kinds, ONLY: default_string_length
@@ -4752,9 +4753,8 @@ CONTAINS
 
 
          IF (.NOT. xc_parse_gpu_fused_funcs(xc_fun_sections, max_funcs, nf, func_ids, &
-
-
                                             func_fams, func_scales, has_grad, has_tau)) RETURN
+         IF (ANY(func_fams(1:nf) >= 10)) RETURN
          IF (has_tau .AND. (.NOT. tau_valid .OR. .NOT. PRESENT(tau_g))) RETURN
 
          rho_cutoff = section_get_rval(xc_section, "density_cutoff")
@@ -4834,13 +4834,15 @@ CONTAINS
       INTEGER                                            :: fam, fid, flags, ifun, ip, n_ext, &
                                                             pbe_param, fid_x, fid_c
       LOGICAL                                            :: is_active, p_exp
-      REAL(KIND=dp)                                      :: fscale, sx, sc
+      REAL(KIND=dp)                                      :: fscale, sx, sc, sx0, cutoff_r, &
+                                                            func_params(max_funcs)
       TYPE(section_vals_type), POINTER                   :: xc_fun
       TYPE(xc_f03_func_info_t)                           :: xc_info
       TYPE(xc_f03_func_t)                                :: xc_func
 
       ok = .FALSE.
       nf = 0
+      func_params = 0.0_dp
       has_grad = .FALSE.
       has_tau = .FALSE.
       ifun = 0
@@ -4914,6 +4916,27 @@ CONTAINS
                func_ids(nf) = fid_c; func_fams(nf) = 0; func_scales(nf) = sc
             END IF
             CYCLE
+         ELSE IF (TRIM(fname) == "PBE_HOLE_T_C_LR") THEN
+            CALL section_vals_val_get(xc_fun, "scale_x", r_val=sx)
+            CALL section_vals_val_get(xc_fun, "cutoff_radius", r_val=cutoff_r)
+            IF (ABS(sx) > 0.0_dp) THEN
+               nf = nf + 1
+               IF (nf > max_funcs) RETURN
+               func_ids(nf) = 0; func_fams(nf) = 10; func_scales(nf) = sx; func_params(nf) = cutoff_r
+            END IF
+            has_grad = .TRUE.
+            CYCLE
+         ELSE IF (TRIM(fname) == "XWPBE") THEN
+            CALL section_vals_val_get(xc_fun, "scale_x", r_val=sx)
+            CALL section_vals_val_get(xc_fun, "scale_x0", r_val=sx0)
+            IF (ABS(sx) > 0.0_dp) RETURN
+            IF (ABS(sx0) > 0.0_dp) THEN
+               nf = nf + 1
+               IF (nf > max_funcs) RETURN
+               func_ids(nf) = 0; func_fams(nf) = 11; func_scales(nf) = sx0; func_params(nf) = 0.0_dp
+            END IF
+            has_grad = .TRUE.
+            CYCLE
          ELSE IF (TRIM(fname) == "VWN") THEN
             CALL section_vals_val_get(xc_fun, "scale", r_val=sc)
             fid_c = xc_f03_functional_get_number("LDA_C_VWN")
@@ -4984,7 +5007,10 @@ CONTAINS
          IF (fam == 2) has_tau = .TRUE.
       END DO
 
-      IF (nf > 0) ok = .TRUE.
+      IF (nf > 0) THEN
+         CALL fft_gpu_xc_set_func_params(func_params, nf)
+         ok = .TRUE.
+      END IF
    END FUNCTION xc_parse_gpu_fused_funcs
 #endif
 

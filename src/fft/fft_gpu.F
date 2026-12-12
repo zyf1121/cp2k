@@ -49,6 +49,7 @@ MODULE fft_gpu
    PUBLIC :: fft_gpu_c1dr3d_3d
    PUBLIC :: fft_gpu_r3dc1d_3d_ps
    PUBLIC :: fft_gpu_c1dr3d_3d_ps
+   PUBLIC :: fft_gpu_xc_set_func_params
    PUBLIC :: fft_gpu_xc_pw_divergence_ps, fft_gpu_xc_pw_gradient_ps, &
              fft_gpu_xc_mgga_fused_ps, fft_gpu_xc_mgga_fused_gspace_ps, &
              fft_gpu_xc_mgga_fused_uks_gspace_ps
@@ -1764,4 +1765,25 @@ CONTAINS
 #endif
    END FUNCTION fft_gpu_xc_mgga_fused_uks_gspace_ps
 
+
+   SUBROUTINE fft_gpu_xc_set_func_params(params, nf)
+      REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: params
+      INTEGER, INTENT(IN)                                :: nf
+#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT) && defined(__parallel)
+      INTERFACE
+         SUBROUTINE fft_gpu_xc_set_func_params_c(params, nf) &
+            BIND(C, name="fft_gpu_xc_set_func_params_c")
+            IMPORT :: C_DOUBLE, C_INT
+            REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN) :: params
+            INTEGER(KIND=C_INT), INTENT(IN), VALUE        :: nf
+         END SUBROUTINE fft_gpu_xc_set_func_params_c
+      END INTERFACE
+      CALL fft_gpu_xc_set_func_params_c(params, nf)
+#else
+      MARK_USED(params)
+      MARK_USED(nf)
+#endif
+   END SUBROUTINE fft_gpu_xc_set_func_params
+
 END MODULE fft_gpu
+
