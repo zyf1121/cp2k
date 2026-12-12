@@ -55,7 +55,13 @@ MODULE hfx_ace_methods
                                               dbcsr_release,&
                                               dbcsr_set,&
                                               dbcsr_type
+   USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
+                                              C_INT,&
+                                              C_LOC,&
+                                              C_NULL_PTR,&
+                                              C_PTR
    USE cp_dbcsr_operations,             ONLY: copy_dbcsr_to_fm,&
+                                              copy_fm_to_dbcsr,&
                                               cp_dbcsr_plus_fm_fm_t
    USE cp_fm_basic_linalg,              ONLY: cp_fm_scale,&
                                               cp_fm_trace,&
@@ -498,7 +504,7 @@ CONTAINS
          CALL cp_fm_create(xi_fm, fmstruct, name="xi")
          CALL cp_fm_struct_release(fmstruct)
 
-         CALL cp_fm_to_fm(mo_coeff, C_occ_fm)
+         CALL cp_fm_to_fm(mo_coeff, C_occ_fm, nocc)
 
          ! Step 4: xi = K_AO * C_occ
          CALL parallel_gemm('N', 'N', nao, nocc, nao, &
@@ -585,7 +591,7 @@ CONTAINS
                                      nrow_global=nao, ncol_global=nocc)
             CALL cp_fm_create(C_occ_fm, fmstruct, name="C_occ_ref_diag")
             CALL cp_fm_struct_release(fmstruct)
-            CALL cp_fm_to_fm(mo_coeff, C_occ_fm)
+            CALL cp_fm_to_fm(mo_coeff, C_occ_fm, nocc)
 
             NULLIFY (fmstruct)
             CALL cp_fm_struct_create(fmstruct, context=blacs_env, &
@@ -704,22 +710,12 @@ CONTAINS
             CALL dbcsr_add(ks_matrix(ispin, 1)%matrix, &
                            matrix_h(1, 1)%matrix, 1.0_dp, 1.0_dp)
             CALL dbcsr_set(ks_aux_fit(ispin)%matrix, 0.0_dp)
-            CALL cp_dbcsr_plus_fm_fm_t( &
-               sparse_matrix=ks_aux_fit(ispin)%matrix, &
-               matrix_v=ace_W(1, ispin), &
-               ncol=nocc, &
-               alpha=-1.0_dp, &
-               keep_sparsity=.TRUE.)
+            CALL ace_minus_wwt_gpu(ks_aux_fit(ispin)%matrix, ace_W(1, ispin), nocc)
             CALL dbcsr_add(ks_aux_fit_hfx(ispin)%matrix, &
                            ks_aux_fit(ispin)%matrix, 0.0_dp, 1.0_dp)
          ELSE
             CALL dbcsr_set(ks_matrix(ispin, 1)%matrix, 0.0_dp)
-            CALL cp_dbcsr_plus_fm_fm_t( &
-               sparse_matrix=ks_matrix(ispin, 1)%matrix, &
-               matrix_v=ace_W(1, ispin), &
-               ncol=nocc, &
-               alpha=-1.0_dp, &
-               keep_sparsity=.TRUE.)
+            CALL ace_minus_wwt_gpu(ks_matrix(ispin, 1)%matrix, ace_W(1, ispin), nocc)
             CALL dbcsr_add(ks_matrix(ispin, 1)%matrix, &
                            matrix_h(1, 1)%matrix, 1.0_dp, 1.0_dp)
          END IF
@@ -936,5 +932,69 @@ CONTAINS
       END IF
 
    END SUBROUTINE hfx_call
+
+! **************************************************************************************************
+!> \brief Compute sparse_matrix += -W * W^T using 4-GPU parallel cuBLAS when available.
+! **************************************************************************************************
+   SUBROUTINE ace_minus_wwt_gpu(sparse_matrix, matrix_w, nocc)
+      TYPE(dbcsr_type), INTENT(INOUT)                    :: sparse_matrix
+      TYPE(cp_fm_type), INTENT(IN)                       :: matrix_w
+      INTEGER, INTENT(IN)                                :: nocc
+
+#if defined(__CUSOLVERMP)
+      INTEGER                                            :: nao, mb, nb, nprow, npcol, myprow, mypcol, &
+                                                            rsrc, csrc, ldw, ldp, used_gpu
+      TYPE(cp_fm_struct_type), POINTER                   :: fm_p_struct
+      TYPE(cp_fm_type)                                   :: fm_p
+      INTERFACE
+         FUNCTION cp_fm_gpu_dm_nt_c(fcomm, nprow, npcol, myprow, mypcol, nao, ncol, mb, nb, rsrc, csrc, &
+                                    v, ldv, g, ldg, has_g, alpha, p, ldp) BIND(C, name="cp_fm_gpu_dm_nt")
+            IMPORT C_INT, C_DOUBLE, C_PTR
+            INTEGER(KIND=C_INT), VALUE :: fcomm, nprow, npcol, myprow, mypcol, nao, ncol, mb, nb, rsrc, csrc
+            TYPE(C_PTR), VALUE         :: v, g, p
+            INTEGER(KIND=C_INT), VALUE :: ldv, ldg, has_g, ldp
+            REAL(KIND=C_DOUBLE), VALUE :: alpha
+            INTEGER(KIND=C_INT)        :: cp_fm_gpu_dm_nt_c
+         END FUNCTION cp_fm_gpu_dm_nt_c
+      END INTERFACE
+
+      used_gpu = 0
+      CALL cp_fm_get_info(matrix_w, nrow_global=nao, nrow_block=mb, ncol_block=nb)
+      nprow = matrix_w%matrix_struct%context%num_pe(1)
+      npcol = matrix_w%matrix_struct%context%num_pe(2)
+      myprow = matrix_w%matrix_struct%context%mepos(1)
+      mypcol = matrix_w%matrix_struct%context%mepos(2)
+      rsrc = matrix_w%matrix_struct%descriptor(7)
+      csrc = matrix_w%matrix_struct%descriptor(8)
+      IF (nprow == npcol .AND. mb == nb .AND. rsrc == csrc .AND. nao >= 512 .AND. nocc > 0) THEN
+         CALL cp_fm_struct_create(fm_p_struct, context=matrix_w%matrix_struct%context, &
+                                  nrow_global=nao, ncol_global=nao, nrow_block=mb, ncol_block=nb, &
+                                  para_env=matrix_w%matrix_struct%para_env)
+         CALL cp_fm_create(fm_p, fm_p_struct)
+         CALL cp_fm_struct_release(fm_p_struct)
+         ldw = MAX(1, SIZE(matrix_w%local_data, 1))
+         ldp = MAX(1, SIZE(fm_p%local_data, 1))
+         used_gpu = cp_fm_gpu_dm_nt_c( &
+                    INT(matrix_w%matrix_struct%para_env%get_handle(), C_INT), &
+                    INT(nprow, C_INT), INT(npcol, C_INT), INT(myprow, C_INT), INT(mypcol, C_INT), &
+                    INT(nao, C_INT), INT(nocc, C_INT), INT(mb, C_INT), INT(nb, C_INT), &
+                    INT(rsrc, C_INT), INT(csrc, C_INT), &
+                    C_LOC(matrix_w%local_data), INT(ldw, C_INT), &
+                    C_NULL_PTR, 1_C_INT, 0_C_INT, &
+                    -1.0_C_DOUBLE, C_LOC(fm_p%local_data), INT(ldp, C_INT))
+         IF (used_gpu /= 0) THEN
+            CALL copy_fm_to_dbcsr(fm_p, sparse_matrix, keep_sparsity=.TRUE.)
+         END IF
+         CALL cp_fm_release(fm_p)
+      END IF
+      IF (used_gpu == 0) THEN
+         CALL cp_dbcsr_plus_fm_fm_t(sparse_matrix=sparse_matrix, matrix_v=matrix_w, &
+                                    ncol=nocc, alpha=-1.0_dp, keep_sparsity=.TRUE.)
+      END IF
+#else
+      CALL cp_dbcsr_plus_fm_fm_t(sparse_matrix=sparse_matrix, matrix_v=matrix_w, &
+                                 ncol=nocc, alpha=-1.0_dp, keep_sparsity=.TRUE.)
+#endif
+   END SUBROUTINE ace_minus_wwt_gpu
 
 END MODULE hfx_ace_methods

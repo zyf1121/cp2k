@@ -1113,8 +1113,16 @@ CONTAINS
       IF (do_hfx) THEN
          ace_section => section_vals_get_subs_vals(hfx_sections, "ACE")
          IF (ASSOCIATED(ace_section)) THEN
-            CALL section_vals_val_get(ace_section, "ACTIVE", l_val=ace_active)
-            CALL section_vals_val_get(ace_section, "REBUILD_FREQUENCY", i_val=ace_rebuild_frequency)
+            BLOCK
+               LOGICAL :: ace_explicit, ace_freq_explicit
+               CALL section_vals_val_get(ace_section, "ACTIVE", l_val=ace_active, explicit=ace_explicit)
+               CALL section_vals_val_get(ace_section, "REBUILD_FREQUENCY", i_val=ace_rebuild_frequency, &
+                                         explicit=ace_freq_explicit)
+               IF (.NOT. ace_explicit .AND. .NOT. dokp .AND. .NOT. qs_env%scf_control%use_ot) THEN
+                  ace_active = .TRUE.
+                  IF (.NOT. ace_freq_explicit) ace_rebuild_frequency = 4
+               END IF
+            END BLOCK
          END IF
       END IF
 
