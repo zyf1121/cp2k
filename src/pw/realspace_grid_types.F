@@ -320,6 +320,12 @@ CONTAINS
                ratio = PRODUCT(REAL(desc%npts, KIND=dp)/n_slices_tmp)/ &
                        PRODUCT(REAL(desc%npts, KIND=dp)/n_slices_tmp + &
                            MERGE([0.0_dp, 0.0_dp, 0.0_dp], 2*[1.06_dp*nmin, 1.05_dp*nmin, 1.03_dp*nmin], n_slices_tmp == [1, 1, 1]))
+               IF (desc%group_size <= 8 .AND. &
+                   n_slices_tmp(1) == pw_grid%para%group%num_pe_cart(1) .AND. &
+                   n_slices_tmp(2) == pw_grid%para%group%num_pe_cart(2) .AND. &
+                   n_slices_tmp(3) == 1) THEN
+                  ratio = ratio + 10.0_dp
+               END IF
                IF (ratio > ratio_best) THEN
                   ratio_best = ratio
                   n_slices = n_slices_tmp
@@ -1320,12 +1326,12 @@ CONTAINS
       ALLOCATE (recv_bufs(0:rs%desc%group_size - 1))
 
       DO i = 0, rs%desc%group_size - 1
-         IF (send_sizes(i) /= 0) THEN
+         IF (i /= my_rs_rank .AND. send_sizes(i) /= 0) THEN
             ALLOCATE (send_bufs(i)%array(send_sizes(i)))
          ELSE
             NULLIFY (send_bufs(i)%array)
          END IF
-         IF (recv_sizes(i) /= 0) THEN
+         IF (i /= my_rs_rank .AND. recv_sizes(i) /= 0) THEN
             ALLOCATE (recv_bufs(i)%array(recv_sizes(i)))
          ELSE
             NULLIFY (recv_bufs(i)%array)
@@ -1336,18 +1342,18 @@ CONTAINS
       recv_reqs = mp_request_null
 
       DO i = 0, rs%desc%group_size - 1
-         IF (recv_sizes(i) /= 0) THEN
+         IF (i /= my_rs_rank .AND. recv_sizes(i) /= 0) THEN
             CALL rs%desc%group%irecv(recv_bufs(i)%array, i, recv_reqs(i))
          END IF
       END DO
 
-      ! do packing
-!$OMP PARALLEL DO DEFAULT(NONE), &
-!$OMP             PRIVATE(k,z,y,x), &
-!$OMP             SHARED(rs,send_tasks,send_bufs,send_disps)
+      ! do packing (skip self-rank: direct OpenMP copy below)
       DO i = 0, rs%desc%group_size - 1
-         k = 0
+         IF (i == my_rs_rank .OR. send_sizes(i) == 0) CYCLE
+         nn = (send_tasks(i, 2) - send_tasks(i, 1) + 1)*(send_tasks(i, 4) - send_tasks(i, 3) + 1)
+!$OMP PARALLEL DO DEFAULT(NONE) PRIVATE(k,z,y,x) SHARED(rs,send_tasks,send_bufs,i,nn)
          DO z = send_tasks(i, 5), send_tasks(i, 6)
+            k = (z - send_tasks(i, 5))*nn
             DO y = send_tasks(i, 3), send_tasks(i, 4)
                DO x = send_tasks(i, 1), send_tasks(i, 2)
                   k = k + 1
@@ -1355,26 +1361,41 @@ CONTAINS
                END DO
             END DO
          END DO
-      END DO
 !$OMP END PARALLEL DO
+      END DO
 
       ALLOCATE (send_reqs(0:rs%desc%group_size - 1))
       send_reqs = mp_request_null
 
       DO i = 0, rs%desc%group_size - 1
-         IF (send_sizes(i) /= 0) THEN
+         IF (i /= my_rs_rank .AND. send_sizes(i) /= 0) THEN
             CALL rs%desc%group%isend(send_bufs(i)%array, i, send_reqs(i))
          END IF
       END DO
 
-      ! do unpacking
-      ! no OMP here so we can unpack each message as it arrives
+      ! Direct OpenMP self-copy (zero buffer allocation, zero MPI!)
+      IF (recv_sizes(my_rs_rank) /= 0) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) PRIVATE(z,y,x) SHARED(pw,rs,recv_tasks,my_rs_rank)
+         DO z = recv_tasks(my_rs_rank, 5), recv_tasks(my_rs_rank, 6)
+            DO y = recv_tasks(my_rs_rank, 3), recv_tasks(my_rs_rank, 4)
+               DO x = recv_tasks(my_rs_rank, 1), recv_tasks(my_rs_rank, 2)
+                  pw%array(x, y, z) = rs%r(x, y, z)
+               END DO
+            END DO
+         END DO
+!$OMP END PARALLEL DO
+      END IF
+
+      ! do unpacking for remote ranks
       DO i = 0, rs%desc%group_size - 1
-         IF (recv_sizes(i) == 0) CYCLE
+         IF (i == my_rs_rank .OR. recv_sizes(i) == 0) CYCLE
 
          CALL mp_waitany(recv_reqs, completed)
-         k = 0
+         nn = (recv_tasks(completed - 1, 2) - recv_tasks(completed - 1, 1) + 1)* &
+              (recv_tasks(completed - 1, 4) - recv_tasks(completed - 1, 3) + 1)
+!$OMP PARALLEL DO DEFAULT(NONE) PRIVATE(k,z,y,x) SHARED(pw,recv_tasks,recv_bufs,completed,nn)
          DO z = recv_tasks(completed - 1, 5), recv_tasks(completed - 1, 6)
+            k = (z - recv_tasks(completed - 1, 5))*nn
             DO y = recv_tasks(completed - 1, 3), recv_tasks(completed - 1, 4)
                DO x = recv_tasks(completed - 1, 1), recv_tasks(completed - 1, 2)
                   k = k + 1
@@ -1382,6 +1403,7 @@ CONTAINS
                END DO
             END DO
          END DO
+!$OMP END PARALLEL DO
       END DO
 
       CALL mp_waitall(send_reqs)
@@ -1591,12 +1613,12 @@ CONTAINS
       ALLOCATE (recv_bufs(0:rs%desc%group_size - 1))
 
       DO i = 0, rs%desc%group_size - 1
-         IF (send_sizes(i) /= 0) THEN
+         IF (i /= my_rs_rank .AND. send_sizes(i) /= 0) THEN
             ALLOCATE (send_bufs(i)%array(send_sizes(i)))
          ELSE
             NULLIFY (send_bufs(i)%array)
          END IF
-         IF (recv_sizes(i) /= 0) THEN
+         IF (i /= my_rs_rank .AND. recv_sizes(i) /= 0) THEN
             ALLOCATE (recv_bufs(i)%array(recv_sizes(i)))
          ELSE
             NULLIFY (recv_bufs(i)%array)
@@ -1607,18 +1629,18 @@ CONTAINS
       recv_reqs = mp_request_null
 
       DO i = 0, rs%desc%group_size - 1
-         IF (recv_sizes(i) /= 0) THEN
+         IF (i /= my_rs_rank .AND. recv_sizes(i) /= 0) THEN
             CALL rs%desc%group%irecv(recv_bufs(i)%array, i, recv_reqs(i))
          END IF
       END DO
 
-      ! do packing
-!$OMP PARALLEL DO DEFAULT(NONE), &
-!$OMP             PRIVATE(k,z,y,x), &
-!$OMP             SHARED(pw,rs,send_tasks,send_bufs,send_disps)
+      ! do packing (skip self-rank: direct OpenMP copy below)
       DO i = 0, rs%desc%group_size - 1
-         k = 0
+         IF (i == my_rs_rank .OR. send_sizes(i) == 0) CYCLE
+         nn = (send_tasks(i, 2) - send_tasks(i, 1) + 1)*(send_tasks(i, 4) - send_tasks(i, 3) + 1)
+!$OMP PARALLEL DO DEFAULT(NONE) PRIVATE(k,z,y,x) SHARED(pw,send_tasks,send_bufs,i,nn)
          DO z = send_tasks(i, 5), send_tasks(i, 6)
+            k = (z - send_tasks(i, 5))*nn
             DO y = send_tasks(i, 3), send_tasks(i, 4)
                DO x = send_tasks(i, 1), send_tasks(i, 2)
                   k = k + 1
@@ -1626,27 +1648,41 @@ CONTAINS
                END DO
             END DO
          END DO
-      END DO
 !$OMP END PARALLEL DO
+      END DO
 
       ALLOCATE (send_reqs(0:rs%desc%group_size - 1))
       send_reqs = mp_request_null
 
       DO i = 0, rs%desc%group_size - 1
-         IF (send_sizes(i) /= 0) THEN
+         IF (i /= my_rs_rank .AND. send_sizes(i) /= 0) THEN
             CALL rs%desc%group%isend(send_bufs(i)%array, i, send_reqs(i))
          END IF
       END DO
 
-      ! do unpacking
-      ! no OMP here so we can unpack each message as it arrives
+      ! Direct OpenMP self-copy (zero buffer allocation, zero MPI!)
+      IF (recv_sizes(my_rs_rank) /= 0) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) PRIVATE(z,y,x) SHARED(pw,rs,recv_tasks,my_rs_rank)
+         DO z = recv_tasks(my_rs_rank, 5), recv_tasks(my_rs_rank, 6)
+            DO y = recv_tasks(my_rs_rank, 3), recv_tasks(my_rs_rank, 4)
+               DO x = recv_tasks(my_rs_rank, 1), recv_tasks(my_rs_rank, 2)
+                  rs%r(x, y, z) = pw%array(x, y, z)
+               END DO
+            END DO
+         END DO
+!$OMP END PARALLEL DO
+      END IF
 
+      ! do unpacking for remote ranks
       DO i = 0, rs%desc%group_size - 1
-         IF (recv_sizes(i) == 0) CYCLE
+         IF (i == my_rs_rank .OR. recv_sizes(i) == 0) CYCLE
 
          CALL mp_waitany(recv_reqs, completed)
-         k = 0
+         nn = (recv_tasks(completed - 1, 2) - recv_tasks(completed - 1, 1) + 1)* &
+              (recv_tasks(completed - 1, 4) - recv_tasks(completed - 1, 3) + 1)
+!$OMP PARALLEL DO DEFAULT(NONE) PRIVATE(k,z,y,x) SHARED(rs,recv_tasks,recv_bufs,completed,nn)
          DO z = recv_tasks(completed - 1, 5), recv_tasks(completed - 1, 6)
+            k = (z - recv_tasks(completed - 1, 5))*nn
             DO y = recv_tasks(completed - 1, 3), recv_tasks(completed - 1, 4)
                DO x = recv_tasks(completed - 1, 1), recv_tasks(completed - 1, 2)
                   k = k + 1
@@ -1654,6 +1690,7 @@ CONTAINS
                END DO
             END DO
          END DO
+!$OMP END PARALLEL DO
       END DO
 
       CALL mp_waitall(send_reqs)
