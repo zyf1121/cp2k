@@ -462,6 +462,34 @@ static int cached_L_n = 0;
 static int cached_L_cplx = 0;
 static int cached_L_dev_id = -1;
 static uint64_t cached_L_hash = 0;
+static unsigned char *cached_glob_a_pinned = NULL;
+static size_t cached_glob_a_bytes = 0;
+static unsigned char *cached_gath_buf = NULL;
+static size_t cached_gath_bytes = 0;
+static unsigned char *get_cached_glob_a_pinned(size_t bytes) {
+  if (bytes > cached_glob_a_bytes) {
+    if (cached_glob_a_pinned != NULL) {
+      cudaFreeHost(cached_glob_a_pinned);
+      cached_glob_a_pinned = NULL;
+      cached_glob_a_bytes = 0;
+    }
+    if (cudaMallocHost((void **)&cached_glob_a_pinned, bytes) == cudaSuccess) {
+      cached_glob_a_bytes = bytes;
+    } else {
+      (void)cudaGetLastError();
+      return NULL;
+    }
+  }
+  return cached_glob_a_pinned;
+}
+static unsigned char *get_cached_gath_buf(size_t bytes) {
+  if (bytes > cached_gath_bytes) {
+    free(cached_gath_buf);
+    cached_gath_buf = (unsigned char *)malloc(bytes);
+    cached_gath_bytes = (cached_gath_buf != NULL) ? bytes : 0;
+  }
+  return cached_gath_buf;
+}
 
 static uint64_t hash_local_mat(const void *ptr, int rows, int cols, int ld,
                                size_t elem, int myprow, int mypcol) {
@@ -684,6 +712,7 @@ static void bc_unpack_to_global(unsigned char *glob, const unsigned char *loc,
   if (rows <= 0 || cols <= 0) return;
   const int pr = (myprow - rsrc + nprow) % nprow;
   const int pc = (mypcol - csrc + npcol) % npcol;
+  #pragma omp parallel for schedule(static)
   for (int lj = 0; lj < cols; lj++) {
     const int gj = ((lj / nb) * npcol + pc) * nb + (lj % nb);
     unsigned char *dst_col = glob + (size_t)gj * (size_t)n * elem;
@@ -707,6 +736,7 @@ static void bc_pack_from_global(unsigned char *loc, const unsigned char *glob,
   if (rows <= 0 || cols <= 0) return;
   const int pr = (myprow - rsrc + nprow) % nprow;
   const int pc = (mypcol - csrc + npcol) % npcol;
+  #pragma omp parallel for schedule(static)
   for (int lj = 0; lj < cols; lj++) {
     const int gj = ((lj / nb) * npcol + pc) * nb + (lj % nb);
     const unsigned char *src_col = glob + (size_t)gj * (size_t)n * elem;
@@ -786,12 +816,18 @@ static int try_solve_root_dense(MPI_Comm comm, int n, int mb, int nb, int rsrc,
            (const unsigned char *)a + (size_t)j * (size_t)lda * elem,
            (size_t)rows * elem);
   }
-  unsigned char *gath_buf = (rank == 0 && tot_cnt > 0) ? (unsigned char *)malloc(tot_cnt * elem) : NULL;
+  unsigned char *gath_buf = (rank == 0 && tot_cnt > 0) ? get_cached_gath_buf(tot_cnt * elem) : NULL;
   MPI_Gatherv(loc_buf, my_cnt, mpi_t, gath_buf, rcnts, rdispls, mpi_t, 0, comm);
 
   unsigned char *glob_a = NULL, *glob_b = NULL;
+  int glob_a_is_pinned = 0;
   if (rank == 0) {
-    glob_a = (unsigned char *)malloc((size_t)n * (size_t)n * elem);
+    glob_a = get_cached_glob_a_pinned((size_t)n * (size_t)n * elem);
+    if (glob_a != NULL) {
+      glob_a_is_pinned = 1;
+    } else {
+      glob_a = (unsigned char *)malloc((size_t)n * (size_t)n * elem);
+    }
     for (int r = 0; r < nranks; r++) {
       bc_unpack_to_global(glob_a, gath_buf + (size_t)rdispls[r] * elem, n, mb, nb,
                           rsrc, csrc, nprow, npcol, all_meta[5 * r + 0],
@@ -962,7 +998,7 @@ static int try_solve_root_dense(MPI_Comm comm, int n, int mb, int nb, int rsrc,
                           all_meta[5 * r + 1], all_meta[5 * r + 2],
                           all_meta[5 * r + 4], elem);
     }
-    free(glob_a);
+    if (!glob_a_is_pinned) free(glob_a);
     free(glob_b);
   }
 
@@ -984,7 +1020,7 @@ static int try_solve_root_dense(MPI_Comm comm, int n, int mb, int nb, int rsrc,
 
   free(loc_buf);
   if (rank == 0) {
-    free(gath_buf);
+    /* gath_buf is cached across SCF steps */
     free(all_meta);
     free(rcnts);
     free(rdispls);
